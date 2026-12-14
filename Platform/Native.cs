@@ -17,6 +17,8 @@ static class Win
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+    /// <summary>The longest time between the two clicks of a double-click, in milliseconds (Windows' mouse setting).</summary>
+    [DllImport("user32.dll")] public static extern uint GetDoubleClickTime();
     [StructLayout(LayoutKind.Sequential)]
     public struct APPBARDATA { public int cbSize; public nint hWnd; public uint uCallbackMessage, uEdge; public RECT rc; public nint lParam; }
 
@@ -38,8 +40,8 @@ static class Win
     [DllImport("user32.dll")] static extern void SwitchToThisWindow(nint h, bool altTab);
     const int ERROR_ACCESS_DENIED = 5;
     [DllImport("user32.dll")] public static extern bool BringWindowToTop(nint h);
-    [DllImport("user32.dll")] public static extern nint SendMessage(nint h, uint msg, nint w, nint l);
-    [DllImport("user32.dll")] public static extern bool PostMessage(nint h, uint msg, nint w, nint l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern nint SendMessage(nint h, uint msg, nint w, nint l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool PostMessage(nint h, uint msg, nint w, nint l);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(nint h, out uint pid);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(nint h, StringBuilder sb, int max);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(nint h, StringBuilder sb, int max);

@@ -5,25 +5,41 @@
         SizeToContent="Width" Height="720" WindowStyle="None" ResizeMode="NoResize"
         ShowInTaskbar="False" Topmost="True" ShowActivated="True" Visibility="Hidden"
         Background="Transparent" UseLayoutRounding="True" TextOptions.TextFormattingMode="Display"
-        FontFamily="Segoe UI" Deactivated="OnDeactivated" PreviewKeyDown="OnKey">
+        FontFamily="Segoe UI" Deactivated="OnDeactivated" PreviewKeyDown="OnKey" PreviewTextInput="OnTextInput">
   <Window.Resources>
     <!-- Colours (Fg, Hover, Press, FgDim, ...) are application resources that follow Windows' personalization. -->
 
-    <!-- Flat button used by the rail and tile-area controls -->
+    <!-- The left strip's buttons and the Power and account panels' entries (RailButton), the only users of this style -->
     <Style x:Key="Flat" TargetType="Button">
       <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
       <Setter Property="Background" Value="Transparent"/>
       <Setter Property="BorderThickness" Value="0"/>
       <Setter Property="Cursor" Value="Arrow"/>
+      <!-- Not WPF's 1-pixel dotted rectangle, which hardly shows (on the dark panel hardly at all): the frame below marks
+           the keyboard focus instead. -->
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
-            <Border x:Name="b" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
-              <ContentPresenter HorizontalAlignment="Left" VerticalAlignment="Center"/>
-            </Border>
+            <Grid>
+              <Border x:Name="b" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
+                <ContentPresenter HorizontalAlignment="Left" VerticalAlignment="Center"/>
+              </Border>
+              <!-- The keyboard focus, drawn as Windows 10 draws it: 2 pixels in the text colour around 1 pixel of the opposite
+                   colour, so one of the two shows on any background. The button is laid out 256 wide and the closed strip
+                   clips it, so the frame takes the width of its nearest Border: the strip (Rail), or for a panel's entry the
+                   panel (RailPanel); 48 closed, 256 open. A mouse press gives these buttons no focus (OnRailPreviewFocus), so
+                   a click shows no frame. (So keep the strip's buttons out of any other Border.) -->
+              <Border x:Name="f" HorizontalAlignment="Left" BorderThickness="2" BorderBrush="{DynamicResource Fg}"
+                      Width="{Binding ActualWidth, RelativeSource={RelativeSource AncestorType=Border}}"
+                      Visibility="Collapsed" IsHitTestVisible="False">
+                <Border BorderThickness="1" BorderBrush="{DynamicResource FocusInner}"/>
+              </Border>
+            </Grid>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource Hover}"/></Trigger>
               <Trigger Property="IsPressed" Value="True"><Setter TargetName="b" Property="Background" Value="{DynamicResource Press}"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="f" Property="Visibility" Value="Visible"/></Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>
@@ -34,6 +50,8 @@
     <Style x:Key="RowItem" TargetType="ListBoxItem">
       <Setter Property="Foreground" Value="{DynamicResource Fg}"/>
       <Setter Property="IsEnabled" Value="{Binding IsInteractive}"/>
+      <!-- A row pressed with the mouse does not scroll into view (OnRowBringIntoView) -->
+      <EventSetter Event="RequestBringIntoView" Handler="OnRowBringIntoView"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="ListBoxItem">
@@ -140,7 +158,16 @@
             </Style>
           </StackPanel.Style>
           <Image Source="{Binding App.Icon}" Width="24" Height="24" Margin="0,0,12,0"/>
-          <TextBlock Text="{Binding App.Name}" FontSize="13" Foreground="{DynamicResource Fg}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="230"/>
+          <StackPanel VerticalAlignment="Center">
+            <TextBlock Text="{Binding App.Name}" FontSize="13" Foreground="{DynamicResource Fg}" TextTrimming="CharacterEllipsis" MaxWidth="230"/>
+            <TextBlock Text="{Binding App.Subtitle}" FontSize="11" Foreground="{DynamicResource FgDim}" TextTrimming="CharacterEllipsis" MaxWidth="230">
+              <TextBlock.Style>
+                <Style TargetType="TextBlock">
+                  <Style.Triggers><DataTrigger Binding="{Binding App.Subtitle, FallbackValue={x:Null}}" Value="{x:Null}"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers>
+                </Style>
+              </TextBlock.Style>
+            </TextBlock>
+          </StackPanel>
         </StackPanel>
         <Grid Height="40" Margin="12,0,10,0">
           <Grid.Style>
@@ -344,7 +371,8 @@
     </DataTemplate>
   </Window.Resources>
 
-  <Grid x:Name="Root" Background="Transparent" MouseMove="OnRootMove" PreviewMouseWheel="OnRootWheel" PreviewMouseDown="OnRootPreviewDown">
+  <Grid x:Name="Root" Background="Transparent" MouseMove="OnRootMove" PreviewMouseWheel="OnRootWheel" PreviewMouseDown="OnRootPreviewDown"
+        PreviewMouseUp="OnRootPreviewUp">
     <Grid.ColumnDefinitions>
       <ColumnDefinition Width="48"/>
       <ColumnDefinition Width="320"/>
@@ -361,7 +389,8 @@
                ItemTemplate="{StaticResource RowTemplate}" ItemContainerStyle="{StaticResource RowItem}"
                ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling"
-               PreviewMouseLeftButtonDown="OnAppDown" PreviewMouseLeftButtonUp="OnAppClick" PreviewMouseRightButtonUp="OnAppRightClick"/>
+               PreviewMouseLeftButtonDown="OnAppDown" PreviewMouseLeftButtonUp="OnAppClick"
+               PreviewMouseRightButtonDown="OnAppRightDown" PreviewMouseRightButtonUp="OnAppRightClick"/>
       <!-- The A–Z grid, in place of the list while it is open -->
       <Grid x:Name="JumpGrid" Grid.Row="0" Background="Transparent" Visibility="Collapsed" MouseLeftButtonUp="OnJumpBackground">
         <ItemsControl x:Name="JumpKeys" HorizontalAlignment="Center" VerticalAlignment="Center">
@@ -407,7 +436,8 @@
     <!-- Start's left strip (built in code). Collapsed it is 48 wide; opened (the hamburger, or resting the pointer on it)
          it is drawn over the app list with its labels, as in Windows 10. The Power and account panels open inside it. -->
     <Border x:Name="Rail" Grid.Column="0" Grid.ColumnSpan="2" HorizontalAlignment="Left" Width="48" ClipToBounds="True"
-            Panel.ZIndex="5" Background="Transparent" MouseEnter="OnRailEnter" MouseLeave="OnRailLeave">
+            Panel.ZIndex="5" Background="Transparent" MouseEnter="OnRailEnter" MouseLeave="OnRailLeave"
+            PreviewMouseLeftButtonDown="OnRailPress" PreviewGotKeyboardFocus="OnRailPreviewFocus">
       <Grid>
         <StackPanel x:Name="RailTop" VerticalAlignment="Top"/>
         <StackPanel x:Name="RailBottom" VerticalAlignment="Bottom"/>

@@ -9,8 +9,9 @@ namespace RestoreWin10;
 /// <list type="bullet">
 /// <item>Windows' own programs are named by full path, so nothing planted in a writable folder, the PATH or App Paths can
 /// stand in for them, and UAC prompts name Microsoft as the publisher.</item>
-/// <item>Arguments are passed as a list, never glued into a command line, and the working directory is one the user
-/// cannot write to.</item>
+/// <item>Arguments are passed as a list, never glued into a command line, and Windows' own programs start in System32,
+/// which the user cannot write to; only Windows PowerShell started without elevation opens in the user's own folder, as
+/// Windows starts it.</item>
 /// <item>What the user chose (apps, tiles, pins, recent files) is started only when it is a local file of a runnable kind
 /// or a Store app id. Web addresses, network paths and anything else are refused and noted in crash.log.</item>
 /// </list>
@@ -29,14 +30,30 @@ static class Launcher
 
     // ---------- Windows' own programs and pages ----------
 
-    /// <summary>One of Windows' own programs, by full path, through the shell (programs that need elevation get their UAC prompt).</summary>
-    public static void Windows(string fullPath, bool elevated = false, params string[] args)
+    /// <summary>One of Windows' own programs, by full path, through the shell (programs that need elevation get their UAC
+    /// prompt). Returns whether it was started.</summary>
+    public static bool Windows(string fullPath, bool elevated = false, params string[] args)
     {
-        if (!Path.IsPathFullyQualified(fullPath)) { Refused("not a full path", fullPath); return; }
-        var psi = new ProcessStartInfo(fullPath) { UseShellExecute = true, WorkingDirectory = System32 };
+        if (!Path.IsPathFullyQualified(fullPath)) { Refused("not a full path", fullPath); return false; }
+        var psi = new ProcessStartInfo(fullPath) { UseShellExecute = true, WorkingDirectory = StartFolder(fullPath, elevated) };
         foreach (var a in args) psi.ArgumentList.Add(a);
         if (elevated) psi.Verb = "runas";
-        Start(psi);
+        return Start(psi);
+    }
+
+    /// <summary>
+    /// The folder one of Windows' own programs starts in. Windows PowerShell started with the user's own rights opens in
+    /// the user's own folder, as Windows starts it (its own shortcut's "Start in"); elevated it stays in System32, as
+    /// Windows starts elevated consoles. Every other program keeps System32, which the user cannot write to: several of
+    /// them elevate themselves (management consoles, Task Manager), and an elevated process must never start in a folder
+    /// the user can write to.
+    /// </summary>
+    internal static string StartFolder(string fullPath, bool elevated)
+    {
+        if (elevated || !Path.IsPathFullyQualified(fullPath) ||
+            !string.Equals(Path.GetFullPath(fullPath), PowerShell, StringComparison.OrdinalIgnoreCase)) return System32;
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        return IsLocalPath(home) && Directory.Exists(home) ? home : System32;
     }
 
     /// <summary>A management console (eventvwr.msc...) through mmc.exe, both by full path.</summary>
@@ -149,6 +166,50 @@ static class Launcher
         }
         return IsLocalPath(t) && Runnable.Contains(Path.GetExtension(t), StringComparer.OrdinalIgnoreCase);
     }
+
+    internal const string ControlPanelItems = @"::{21EC2020-3AEA-1069-A2DD-08002B30309D}\";
+    internal const string ControlPanelTasks = @"::{26EE0668-A00A-44D7-9371-BEB064C98683}\0\::{ED7BA470-8E54-465E-825C-99712043E01C}\";
+
+    /// <summary>
+    /// A Control Panel entry in one of the two exact forms Windows' own Control Panel folders use (ControlPanelIndex): an
+    /// item by its id ("...\::{GUID}") or a task by its id ("...\{GUID}"). Nothing typed or stored elsewhere matches, and
+    /// there is no room for anything extra: no spaces, no "0x" or "+" inside the id, nothing before or after it.
+    /// </summary>
+    public static bool IsControlPanelEntry(string? p)
+    {
+        if (p == null || p.Length > 160) return false;
+        if (p.StartsWith(ControlPanelTasks, StringComparison.OrdinalIgnoreCase)) return IsBracedGuid(p.AsSpan(ControlPanelTasks.Length));
+        return p.StartsWith(ControlPanelItems + "::", StringComparison.OrdinalIgnoreCase) && IsBracedGuid(p.AsSpan(ControlPanelItems.Length + 2));
+    }
+
+    /// <summary>
+    /// Exactly "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}": 38 characters, ASCII hex digits, hyphens and braces at their fixed
+    /// places. (Guid.TryParseExact is not used: it ignores surrounding white space and accepts "0x" and "+" in a part.)
+    /// </summary>
+    internal static bool IsBracedGuid(ReadOnlySpan<char> s)
+    {
+        if (s.Length != 38 || s[0] != '{' || s[37] != '}') return false;
+        for (int i = 1; i < 37; i++)
+            if (i is 9 or 14 or 19 or 24 ? s[i] != '-' : !char.IsAsciiHexDigit(s[i])) return false;
+        return true;
+    }
+
+    /// <summary>
+    /// Opens a Control Panel item or task, so that the shell's work (and its handles, see <see cref="ThroughShell"/>) stays
+    /// out of RestoreWin10 and what runs is what Windows registered for the entry. An item goes to File Explorer by its full
+    /// name. A task cannot: Windows does not parse a task's name back, and File Explorer shows Documents instead. A task is
+    /// opened by the search helper, which finds it in Windows' own list of tasks (ControlPanelIndex.RunOpener). Returns
+    /// whether File Explorer or the helper was started; whether it then found the entry is theirs to show.
+    /// </summary>
+    public static bool ControlPanel(string entry)
+    {
+        if (!IsControlPanelEntry(entry)) { Refused("not a Control Panel entry", entry); return false; }
+        return OpensThroughHelper(entry) ? ControlPanelIndex.Open(entry) : Windows(Explorer, false, "shell:" + entry);
+    }
+
+    /// <summary>Whether <paramref name="entry"/> is a Control Panel task, which only the search helper can open.</summary>
+    public static bool OpensThroughHelper(string? entry) =>
+        IsControlPanelEntry(entry) && entry!.StartsWith(ControlPanelTasks, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// A program's own jump-list task: a program (.exe) on this PC, started with the command line that program wrote for

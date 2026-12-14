@@ -113,6 +113,7 @@ public partial class App : Application
 
         _menu = new StartMenu();
         Personalization.Start(_menu);   // the (hidden) Start window hears Settings' broadcasts
+        EnvironmentRefresh.Start(_menu);   // ...and "Environment": programs started from RestoreWin10 get a PATH edited since
         _hook = new KeyHook();
         // Raised on the hook's own thread, which must never wait for Start to open (see KeyHook): queue it and return.
         _hook.WinKeyTapped += () => Dispatcher.BeginInvoke(() =>
@@ -151,6 +152,10 @@ public partial class App : Application
 #if DEV_BUILD
         // Memory measurement (Phase 7): Start off-screen only, no taskbar; the probe ends the process.
         if (e.Args.Contains("--memprobe")) { MemProbe.Run(_menu, preload, e.Args.Contains("--software") ? "software" : "default"); return; }
+        // Control Panel search measured inside the shell process (reads, handles, modules, search times), off-screen.
+        if (e.Args.Contains("--searchprobe")) { SearchProbe.Run(_menu, preload); return; }
+        // Start's keys alone (search results and the full list), off-screen.
+        if (e.Args.Contains("--keyprobe")) { SearchProbe.RunKeys(_menu, preload); return; }
 #endif
 
         // --replace : dock at the bottom and hide the native taskbar while running.

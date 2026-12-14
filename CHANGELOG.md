@@ -1,5 +1,66 @@
 # Changelog
 
+## 2.1.0 (2026-12-14)
+
+### Search
+
+* Search in Start and in the taskbar's box finds Control Panel items and tasks, as Windows 10's did: "environment"
+  finds "Edit the system environment variables". They are listed after the apps, marked "Control Panel". Items are
+  opened by File Explorer, tasks by a short-lived helper that finds them in Windows' own list of tasks.
+* In Start's search results, the first presses of Down changed nothing, and typing then no longer reached the search
+  box. Each press now moves the highlight one row, and typing goes on in the box.
+* In Start's search results and its full app list, Up and Down go round from the last row to the first and back, as
+  they already did in the taskbar's search box.
+
+### Start menu
+
+* A press elsewhere (the left strip, the tiles' background, another app), slid onto an app in the list and let go
+  there, started it. An app in the list now starts, and its right-click menu opens, only when the mouse button goes
+  down and comes up on it.
+* A click on the list beside the open left strip, meant to close the strip, also started the app under the pointer,
+  hidden under the strip; so did the click that closed a right-click menu, and the second click of a double-click. A
+  click beside the open strip (which closes it and any open panel), or one that closes a right-click menu, now does
+  only that, and the keys are then as when Start opens.
+* A press on the last, partly shown app in the list scrolled the list, so the app below it started instead.
+* Enter on a focused button of the left strip (reached with Tab, or clicked) started the highlighted app, or the best
+  match of a search, instead of pressing the button. Enter now acts on the highlighted app only from the search box or
+  the app list; on the strip's buttons it presses the button, as in Windows 10, so on Power it opens the Power panel.
+  While the Power or account panel is open, Enter starts nothing: on the panel's own button it closes the panel, and
+  the panel's entries are chosen with a click (or Space).
+* A press on a button of the left strip, or on an entry of its Power or account panel, gave it the keyboard focus,
+  unseen, even when the press was slid off and nothing was clicked; Space then carried the entry out (Restart, Shut
+  down...). A press now leaves the keyboard focus where it was.
+* The keyboard focus on the strip's buttons and the panels' entries was hard to see. A clear frame now marks it, as in
+  Windows 10.
+* The keyboard focus could leave an open Power or account panel: Tab went on into the app list, and Up from Power went
+  to the list under the open strip. The panel now keeps it: Up and Down go round its entries and its button, and Esc
+  closes it.
+* While the left strip was open, Enter in the search box or the app list started an app hidden under the strip. It now
+  starts nothing, and typing closes an open panel, then the strip.
+* Letters typed while a button of the strip had the keyboard focus vanished. They now go into the search box.
+* Enter right after opening Start, with nothing typed, started the app last highlighted or clicked in the app list (or
+  opened or closed that folder). It now does nothing, and Down starts at the first app, as in Windows 10.
+* End in the app list could stop one row short, with the last row cut off. It now goes to the last row.
+
+### Programs started from RestoreWin10
+
+* They get the environment variables (such as PATH) your account has now, as File Explorer does: when RestoreWin10
+  starts, and whenever Windows announces a change (as the Environment Variables window and installers do).
+* Windows PowerShell from the Start button's right-click menu opened in `C:\Windows\System32`. It now opens in your
+  own folder, as in Windows 10; "Windows PowerShell (Admin)" still opens in `System32`.
+
+### Security
+
+* Control Panel's folders are read in a short-lived helper process, never in the shell. Its answer is checked line by
+  line, and only exact Control Panel ids are opened. Programs the helper itself starts while it reads end with it.
+* Control Panel icons are read only from files in the Windows and Program Files folders.
+
+### Known limits
+
+* Settings pages and files are not searched. Control Panel entries are found by name, not by keyword. Legacy Control
+  Panel applets without a class id may be left out. Names are matched in Windows' display language. Control Panel is
+  read at the first search, so its entries join the results a moment later, and read again at most once an hour.
+
 ## 2.0.14 (2026-11-19)
 
 ### Reliability

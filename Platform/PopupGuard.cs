@@ -15,7 +15,7 @@ public static class PopupGuard
     delegate nint HookProc(int code, nint wParam, nint lParam);
     [StructLayout(LayoutKind.Sequential)] struct MSLLHOOKSTRUCT { public Win.POINT pt; public uint mouseData, flags, time; public nint extra; }
 
-    [DllImport("user32.dll")] static extern nint SetWindowsHookEx(int id, HookProc fn, nint mod, uint tid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern nint SetWindowsHookEx(int id, HookProc fn, nint mod, uint tid);
     [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(nint h);
     [DllImport("user32.dll")] static extern nint CallNextHookEx(nint h, int code, nint w, nint l);
     [DllImport("user32.dll")] static extern nint WindowFromPoint(Win.POINT p);

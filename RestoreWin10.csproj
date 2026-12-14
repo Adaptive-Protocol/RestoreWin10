@@ -35,6 +35,10 @@
          - stack traces in crash.log name source files relative to the project, not the build machine's folders. -->
     <AppHostDotNetSearch>Global</AppHostDotNetSearch>
     <PathMap>$(MSBuildProjectDirectory)=RestoreWin10</PathMap>
+    <!-- No SourceLink: in a clone that has a GitHub remote, the SDK would embed the build folder's full path (and with it
+         the builder's account name) in the exe's debug data, compressed, where a string search does not find it. Without
+         it, the same commit also builds to the same exe in any folder. -->
+    <EnableSourceLink>false</EnableSourceLink>
     <!-- No .NET startup hooks: a DOTNET_STARTUP_HOOKS variable set for this account cannot load code into RestoreWin10,
          including into the elevated setup step. -->
     <StartupHookSupport>false</StartupHookSupport>
@@ -48,7 +52,7 @@
     <Description>Windows 10 Start menu and taskbar for Windows 11</Description>
     <Company>RestoreWin10</Company>
     <Copyright>Copyright (c) 2026 RestoreWin10</Copyright>
-    <Version>2.0.14</Version>
+    <Version>2.1.0</Version>
   </PropertyGroup>
 
   <!-- Debug builds are development copies (Platform\Identity.cs): they run next to the installed RestoreWin10 and

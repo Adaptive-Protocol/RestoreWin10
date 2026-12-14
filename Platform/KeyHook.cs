@@ -33,15 +33,15 @@ public sealed class KeyHook : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     struct MSG { public nint hwnd; public uint message; public nint wParam, lParam; public uint time; public int x, y, priv; }
 
-    [DllImport("user32", SetLastError = true)] static extern nint SetWindowsHookEx(int id, HookProc fn, nint mod, uint tid);
+    [DllImport("user32", CharSet = CharSet.Unicode, SetLastError = true)] static extern nint SetWindowsHookEx(int id, HookProc fn, nint mod, uint tid);
     [DllImport("user32")] static extern bool UnhookWindowsHookEx(nint h);
     [DllImport("user32")] static extern nint CallNextHookEx(nint h, int code, nint w, nint l);
     [DllImport("user32")] static extern uint SendInput(uint n, INPUT[] inputs, int size);
-    [DllImport("user32")] static extern int GetMessage(out MSG m, nint hwnd, uint min, uint max);
+    [DllImport("user32", CharSet = CharSet.Unicode)] static extern int GetMessage(out MSG m, nint hwnd, uint min, uint max);
     [DllImport("user32")] static extern nint SetTimer(nint hwnd, nint id, uint ms, nint fn);
-    [DllImport("user32")] static extern bool PostThreadMessage(uint tid, uint msg, nint w, nint l);
+    [DllImport("user32", CharSet = CharSet.Unicode)] static extern bool PostThreadMessage(uint tid, uint msg, nint w, nint l);
     [DllImport("kernel32")] static extern uint GetCurrentThreadId();
-    [DllImport("kernel32")] static extern nint GetModuleHandle(string? name);
+    [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern nint GetModuleHandle(string? name);
 
     /// <summary>A Windows-key tap. Raised on the hook's thread: hand the work to the UI thread without waiting.</summary>
     public event Action? WinKeyTapped;

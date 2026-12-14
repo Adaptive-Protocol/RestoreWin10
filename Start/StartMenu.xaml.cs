@@ -36,6 +36,8 @@ public partial class StartMenu : Window
     FrameworkElement? _ghost;
     DateTime _lastShuffle;
     AppEntry? _listApp;     // a list row the button went down on (becomes a drag if the mouse travels)
+    Row? _pressRow;         // the row a left press on the list began on: only a release on that same row acts on it (OnAppClick)
+    Row? _rightPressRow;    // the same for the right button: only a release on that same row opens its menu (OnAppRightClick)
     bool _appDrag;          // the dragged tile is a new pin coming from the list, not an existing tile
     bool _overTiles;        // the ghost's centre is somewhere in the tile area
     bool _overList;         // ... or over the app list: letting go there unpins the tile
@@ -44,12 +46,31 @@ public partial class StartMenu : Window
     Point _lastPt;
     DispatcherTimer? _shuffleRetry;   // re-checks the ghost's position after a cooldown swallowed a move
 
+    /// <summary>A press closing a context menu, as WPF tells the menu (any menu: see the static constructor). Read by OnRootPreviewDown.</summary>
+    static (MouseButton Button, int Time)? s_menuClickAway;
+
+    static StartMenu()
+    {
+        // A press that closes a context menu does nothing else (OnRootPreviewDown). WPF tells the menu of a press outside it,
+        // then passes that press on to what lies under it, so a click meant to close a menu started the row or tile under it.
+        // Every menu counts: Start's own (OpenPopup) and WPF's, the text boxes' Cut, Copy and Paste and the scroll bars' menu.
+        EventManager.RegisterClassHandler(typeof(ContextMenu), Mouse.PreviewMouseDownOutsideCapturedElementEvent,
+            new MouseButtonEventHandler((_, e) => s_menuClickAway = (e.ChangedButton, e.Timestamp)), handledEventsToo: true);
+    }
+
     public StartMenu()
     {
         InitializeComponent();
         Groups.ItemsSource = _groups;
         BuildRail();
         Root.AddHandler(MouseLeftButtonUpEvent, new MouseButtonEventHandler(OnRootUp), handledEventsToo: true);
+        // A right press on a row is over once any right release reaches the window (after the list's own, OnAppRightClick), or
+        // the pointer leaves it: a later release on that row, after a press made elsewhere, opens no menu.
+        Root.AddHandler(MouseUpEvent, new MouseButtonEventHandler((_, e) => { if (e.ChangedButton == MouseButton.Right) _rightPressRow = null; }),
+                        handledEventsToo: true);
+        Root.MouseLeave += (_, _) => _rightPressRow = null;
+        // The end of a left press on the strip: it has been through the button under it (OnRailPress, OnRailPreviewFocus).
+        Rail.AddHandler(MouseLeftButtonDownEvent, new MouseButtonEventHandler((_, _) => _railPress = false), handledEventsToo: true);
 
         // Windows' colours (light/dark, accent tiles, transparency, accent-coloured Start), followed live.
         SourceInitialized += (_, _) => Personalization.Follow(this, Personalization.Kind.Start);
@@ -75,7 +96,7 @@ public partial class StartMenu : Window
     {
         RailTop.Children.Clear();
         RailBottom.Children.Clear();
-        RailTop.Children.Add(RailButton("\ue700", "START", ToggleRail, bold: true));
+        RailTop.Children.Add(RailButton("\ue700", "START", OnHamburger, bold: true));
         // The signed-in user, as in Windows 10: picture (or the person glyph) and display name. A left-click opens the
         // account panel; a right-click does nothing (Windows 10 did the same on both, which the user asked to drop).
         _userButton = RailButton("\ue77b", Session.DisplayName, ShowAccountPanel, picture: Session.MyPicture);
@@ -136,6 +157,17 @@ public partial class StartMenu : Window
         SetRail(open);
     }
 
+    /// <summary>
+    /// The hamburger opens or closes the strip. A click that closes it counts as a press that closed something: the rest of its
+    /// double-click does nothing (OnRootPreviewDown). The strip shrinks at once, so the second click landed on the list, on the
+    /// row that had lain under the strip, and started it.
+    /// </summary>
+    void OnHamburger()
+    {
+        ToggleRail();
+        if (!_railExpanded) _dismissal = (MouseButton.Left, Environment.TickCount, false);
+    }
+
     /// <summary>Resting the pointer on the strip opens it after a moment, as in Windows 10.</summary>
     void OnRailEnter(object s, MouseEventArgs e)
     {
@@ -151,7 +183,10 @@ public partial class StartMenu : Window
     void OnRailLeave(object s, MouseEventArgs e)
     {
         _railHover?.Stop();
-        if (_railExpanded && !_railPinned && _panel == RailPanelKind.None) SetRail(false);
+        // A finger or a pen leaving the strip is on its way to a tap somewhere else (a finger has no hover): the strip stays
+        // open, and the tap only closes it (OnRootPreviewDown). Closed here, the tap went on to the row under it, hidden
+        // under the strip until then, and started it.
+        if (_railExpanded && !_railPinned && _panel == RailPanelKind.None && !FromPen(e)) SetRail(false);
     }
 
     void SetRail(bool open, bool animate = true)
@@ -206,14 +241,29 @@ public partial class StartMenu : Window
     /// <summary>Opens a panel in the strip, just above the button it belongs to, and keeps the strip open while it is up.</summary>
     void OpenRailPanel(RailPanelKind kind, List<(string? Glyph, string Text, ImageSource? Picture, Action Act)> items, Button anchor)
     {
+        // A keyboard focus elsewhere in the strip (Tab put it on another of its buttons, then a click opened this panel) goes
+        // to the panel's own button: the strip's other buttons stop taking the focus below, and WPF would then drop it on the
+        // window, unseen.
+        if (Rail.IsKeyboardFocusWithin && !anchor.IsKeyboardFocused) anchor.Focus();
         RailPanelItems.Children.Clear();
         foreach (var (glyph, text, picture, act) in items)
         {
-            var row = RailButton(glyph ?? "", text, act, picture);
+            var choose = act;
+#if DEV_BUILD
+            choose = () => { if (ProbeNoLaunch) ProbeChosen = text; else act(); };   // probes: noted, never carried out
+#endif
+            var row = RailButton(glyph ?? "", text, choose, picture);
             row.Height = 40;
+            // Not a Tab stop: an entry is reached only with Up or Down from the panel's own button (OnKey). (Shift+Tab from
+            // the list came round to the last entry, Restart perhaps, under the open strip.)
+            row.IsTabStop = false;
             RailPanelItems.Children.Add(row);
         }
         _panel = kind;
+        // Meanwhile the strip's other buttons take no keyboard focus: some of them lie under the panel, and none is needed
+        // while it is open, so Tab, Shift+Tab or an arrow key cannot put the focus on a button that cannot be seen (Space
+        // would press it).
+        foreach (var b in StripButtons()) b.Focusable = b == anchor;
         _railPinned = true;
         SetRail(true);
         Rail.UpdateLayout();
@@ -224,18 +274,189 @@ public partial class StartMenu : Window
 
     void CloseRailPanel()
     {
+        if (RailPanelItems.IsKeyboardFocusWithin) PanelButton()?.Focus();   // an entry with the focus is about to go: back to the panel's own button, in view
         RailPanel.Visibility = Visibility.Collapsed;
         RailPanelItems.Children.Clear();
         _panel = RailPanelKind.None;
+        foreach (var b in StripButtons()) b.Focusable = true;
     }
 
-    /// <summary>A press anywhere else closes an open panel, and a press outside the open strip closes the strip.</summary>
+    /// <summary>The strip's own buttons: the hamburger, the account, the folders and Power (not a panel's entries).</summary>
+    IEnumerable<Button> StripButtons() => RailTop.Children.OfType<Button>().Concat(RailBottom.Children.OfType<Button>());
+
+    /// <summary>Whether <paramref name="src"/> is an entry of the open panel.</summary>
+    bool IsEntry(object src) => src is Button b && RailPanelItems.Children.Contains(b);
+
+    /// <summary>Whether <paramref name="src"/> is one of the strip's own buttons or a panel's entry.</summary>
+    bool IsRailButton(object src) => IsEntry(src) || (src is Button b && StripButtons().Contains(b));
+
+    /// <summary>Whether <paramref name="src"/> is the open panel's own button or one of its entries.</summary>
+    bool InPanel(object src) => _panel != RailPanelKind.None && src is Button b && (b == PanelButton() || IsEntry(b));
+
+    /// <summary>
+    /// Up (-1) or Down (+1) in an open panel: round its entries, top to bottom, and its own button below them, by the rule of
+    /// the search results' arrows (<see cref="NextRow"/>). Only entries wholly in view count: an account panel taller than
+    /// the room above its button has its last entries cut off at the bottom (measured), and the keyboard focus never rests on
+    /// an entry that cannot be read. While Space is held down nothing moves, so the focus never reaches an entry with Space
+    /// already down. (An entry that Space itself pressed is let go instead: OnKey.)
+    /// </summary>
+    void MoveInPanel(object from, int by)
+    {
+        if (SpaceDown()) return;
+        Rail.UpdateLayout();
+        var ring = RailPanelItems.Children.OfType<Button>().Where(InView).Append(PanelButton()!).ToList();
+        ring[NextRow(ring.IndexOf((Button)from), by, ring.Count)].Focus();
+    }
+
+    /// <summary>Whether all of a panel's <paramref name="entry"/> shows, top to bottom (the panel's list cuts off what does not fit).</summary>
+    bool InView(Button entry)
+    {
+        var shown = System.Windows.Controls.Primitives.LayoutInformation.GetLayoutClip(RailPanelItems)?.Bounds ?? new Rect(RailPanelItems.RenderSize);
+        double top = entry.TranslatePoint(default, RailPanelItems).Y;
+        return top >= shown.Top - 0.5 && top + entry.ActualHeight <= shown.Bottom + 0.5;
+    }
+
+    /// <summary>
+    /// Whether the pointer rests on a strip button or entry other than <paramref name="entry"/>: that one shows the hover tint,
+    /// which reads as a choice, while Space would carry out the framed <paramref name="entry"/>.
+    /// </summary>
+    bool HoverElsewhere(Button entry) => RailPanelItems.Children.OfType<Button>().Concat(StripButtons()).Any(b => b != entry && Over(b));
+
+    /// <summary>Whether the pointer rests on <paramref name="e"/> or on anything in it.</summary>
+    bool Over(UIElement e)
+    {
+#if DEV_BUILD
+        if (ProbeHover != null) return e == ProbeHover || e.IsAncestorOf(ProbeHover);   // probes: the stand-in
+#endif
+        return e.IsMouseOver;
+    }
+
+    /// <summary>Whether Space is held down.</summary>
+    bool SpaceDown()
+    {
+#if DEV_BUILD
+        if (ProbeSpaceDown) return true;   // probes: the stand-in
+#endif
+        return Keyboard.IsKeyDown(Key.Space);
+    }
+
+    /// <summary>Whether the left or the right mouse button is held down.</summary>
+    bool ButtonDown()
+    {
+#if DEV_BUILD
+        if (ProbeButtonDown) return true;   // probes: the stand-in
+#endif
+        return Mouse.LeftButton == MouseButtonState.Pressed || Mouse.RightButton == MouseButtonState.Pressed;
+    }
+
+    /// <summary>Whether a mouse event comes from a finger or a pen (WPF turns their input into mouse input as well).</summary>
+    bool FromPen(MouseEventArgs e)
+    {
+#if DEV_BUILD
+        if (ProbePen) return true;   // probes: the stand-in
+#endif
+        return e.StylusDevice != null;
+    }
+
+#if DEV_BUILD
+    /// <summary>Probes only: stands in for the pointer resting on an element (<see cref="Over"/>; IsMouseOver cannot be set off-screen).</summary>
+    internal UIElement? ProbeHover;
+    /// <summary>Probes only: stands in for Space being held down (<see cref="SpaceDown"/>; Keyboard.IsKeyDown reads the real keyboard).</summary>
+    internal bool ProbeSpaceDown;
+    /// <summary>Probes only: stands in for a mouse button held down (<see cref="ButtonDown"/>; Mouse reads the real mouse).</summary>
+    internal bool ProbeButtonDown;
+    /// <summary>Probes only: stands in for mouse input that came from a finger or a pen (<see cref="FromPen"/>).</summary>
+    internal bool ProbePen;
+#endif
+
+    bool _railPress;   // a left press on the strip is on its way to the button under it (OnRailPreviewFocus)
+
+    /// <summary>A left press on the strip: the button under it is not to take the keyboard focus (<see cref="OnRailPreviewFocus"/>).</summary>
+    void OnRailPress(object s, MouseButtonEventArgs e) => _railPress = true;
+
+    /// <summary>
+    /// The mouse gives the strip's buttons and the panels' entries no keyboard focus. WPF's button takes it on a left press,
+    /// click or no click, and nothing gave it back: a press slid off before release left it there, unseen, and Space then
+    /// carried out a panel's entry at once. Now the focus stays where it was, so typing goes on where it went, and the frame
+    /// shows only where the keyboard put the focus. The button still captures the mouse and clicks. A group or folder name
+    /// being typed stays in its box, as after a press on the strip's background: Enter ends the renaming, as before. (Moving
+    /// the focus to the search box to end it let that Enter start the search's best match.)
+    /// </summary>
+    void OnRailPreviewFocus(object s, KeyboardFocusChangedEventArgs e)
+    {
+        if (_railPress) e.Handled = true;   // a handled PreviewGotKeyboardFocus leaves the focus where it was
+    }
+
+    int _dismissing;               // the buttons whose press only closed something, a bit each: their releases are taken too (OnRootPreviewUp)
+    // The last press, if it only closed something: the rest of its double-click is taken too. Menu: it closed a context menu.
+    (MouseButton Button, int Time, bool Menu)? _dismissal;
+    int? _menuClosedAt;            // when a press outside a context menu closed it first (CloseMenuForPress): a press made before then closed it
+
+    static int Bit(MouseButton b) => 1 << (int)b;
+
+    /// <summary>
+    /// A press anywhere else closes an open panel. A press that closes something does nothing else: a press outside the open
+    /// strip, which closes the strip; a press that closes a context menu; and the next clicks of a double-click whose first
+    /// click did one of these, or was a click on the hamburger that closed the strip. It is taken here, before anything under
+    /// it sees it (WPF then raises no MouseDown either), and so is its release (<see cref="OnRootPreviewUp"/>). The list lies
+    /// under the open strip, blurred, with a row's icon and name under the strip itself, so a click meant to close the strip
+    /// looked like one on empty space, and the list started the row under it; a click meant to close a menu started the row or
+    /// tile under it. A text box under the press (the search box, a group's or a folder's name) still takes it as usual, the
+    /// focus and the caret, as it starts nothing: typing then goes where the user clicked. A press taken leaves the keys as a
+    /// fresh opening of Start leaves them (see the end).
+    /// </summary>
     void OnRootPreviewDown(object s, MouseButtonEventArgs e)
     {
-        if (_panel != RailPanelKind.None && !RailPanel.IsMouseOver &&
-            !(_panel == RailPanelKind.Power ? _powerButton : _userButton)!.IsMouseOver)
-            CloseRailPanel();
-        if (_railExpanded && !Rail.IsMouseOver) SetRail(false);
+        // A new press: nothing left over from an earlier one counts. (The strip's own handler and the list's, further down
+        // this press's way, set theirs again.)
+        _railPress = false;
+        _pressRow = null;
+        _rightPressRow = null;
+        _listApp = null;
+        _dismissing &= ~Bit(e.ChangedButton);   // this button's last press is over, its release seen or not
+        bool closesMenu = (s_menuClickAway is { } away && away.Button == e.ChangedButton && away.Time == e.Timestamp) ||
+                          (_menuClosedAt is { } closed && unchecked(e.Timestamp - closed) <= 0);   // made before the menu closed
+        // The rest of a double-click: WPF counts a click as a double-click's second only at the same spot, soon. After a press
+        // that closed a menu it counted that press where the menu's own window measured it, so the second is a first one again:
+        // there, any press of the button within the double-click time of the menu's press is taken (a pen's double-tap may take
+        // longer: WPF allows it 800 ms). A third click at the same spot is a second one again, for WPF.
+        uint window = Win.GetDoubleClickTime();
+        if (FromPen(e)) window = Math.Max(window, 800u);
+        bool again = _dismissal is { } last && last.Button == e.ChangedButton &&
+                     (e.ClickCount > 1 || (last.Menu && unchecked(e.Timestamp - last.Time) is var dt && dt >= 0 && dt <= window));
+        s_menuClickAway = null;
+        _menuClosedAt = null;
+        _dismissal = null;
+        if (_panel != RailPanelKind.None && !Over(RailPanel) && !Over(PanelButton()!)) CloseRailPanel();
+        bool outside = _railExpanded && !Over(Rail);
+        if (outside) SetRail(false);
+        if (!(outside || closesMenu || again) || TextBoxAt(e.OriginalSource) != null) return;
+        _dismissing |= Bit(e.ChangedButton);
+        _dismissal = (e.ChangedButton, e.Timestamp, closesMenu);
+        e.Handled = true;
+        // The keys as a fresh opening of Start leaves them: the keyboard focus in the search box (a group's or a folder's name
+        // being typed keeps it, and so does a panel still open, which keeps the keys), and with nothing typed, no row
+        // highlighted. Taken, the press no longer moves the focus as it used to (the tile area took it), a menu gives it back
+        // to its row as it closes, and a strip button keeps it: typing went to the list, and Enter started the highlighted row,
+        // or opened a folder.
+        if (Keyboard.FocusedElement is not TextBox && !InPanel(Keyboard.FocusedElement)) Search.Focus();
+        if (Search.Text.Trim().Length == 0) Apps.SelectedItem = null;
+    }
+
+    /// <summary>The release of a press that only closed something (<see cref="OnRootPreviewDown"/>) is taken too: no row starts, no menu opens.</summary>
+    void OnRootPreviewUp(object s, MouseButtonEventArgs e)
+    {
+        if ((_dismissing & Bit(e.ChangedButton)) == 0) return;
+        _dismissing &= ~Bit(e.ChangedButton);
+        e.Handled = true;
+    }
+
+    /// <summary>The text box <paramref name="src"/> lies in (the search box, a group's or a folder's name box), if any.</summary>
+    static TextBox? TextBoxAt(object src)
+    {
+        for (var d = src as DependencyObject; d != null; d = d is Visual ? VisualTreeHelper.GetParent(d) : LogicalTreeHelper.GetParent(d))
+            if (d is TextBox t) return t;
+        return null;
     }
 
     // ---------- data ----------
@@ -372,6 +593,10 @@ public partial class StartMenu : Window
 
     void SaveTiles()
     {
+#if DEV_BUILD
+        ProbeTileSaves++;
+        if (ProbeNoLaunch) return;   // probes: the development copy's tiles are never rewritten (a check gives a group's name box the focus)
+#endif
         static State.TileRef Ref(Tile t) => t.IsFolder
             ? new State.TileRef("", t.Size, t.Folder!.Tiles.Select(c => new State.TileRef(c.App.Path, c.Size)).ToList(), t.Folder.Name)
             : new State.TileRef(t.App.Path, t.Size);
@@ -386,7 +611,7 @@ public partial class StartMenu : Window
     /// The full list (Recently added, Most used, A–Z with folders) or, with search text, the matching apps: never
     /// "Recently added" or folders there, as in Windows 10.
     /// </summary>
-    void ShowList(string q)
+    void ShowList(string q, string? keepSelected = null)
     {
         HideJumpGrid();
         var rows = q.Length == 0
@@ -395,7 +620,10 @@ public partial class StartMenu : Window
             : FindApps(q).Select(a => new Row { App = a }).ToList();
         _rows = new ObservableCollection<Row>(rows);
         Apps.ItemsSource = _rows;
-        if (q.Length > 0) Apps.SelectedItem = _rows.FirstOrDefault();
+        // Search results that were redrawn keep the row the user had chosen (by what it opens), wherever it moved to.
+        if (q.Length > 0)
+            Apps.SelectedItem = (keepSelected == null ? null : _rows.FirstOrDefault(r => r.App?.Path.Equals(keepSelected, StringComparison.OrdinalIgnoreCase) == true))
+                                ?? _rows.FirstOrDefault();
     }
 
     /// <summary>Opens or closes a folder in place: its apps appear (or go) right below it, nothing else moves.</summary>
@@ -588,23 +816,119 @@ public partial class StartMenu : Window
 
     public void Dismiss() => Hide();
 
-    /// <summary>Apps matching <paramref name="q"/>, best matches first (used by the taskbar search pane).</summary>
-    public IReadOnlyList<AppEntry> Find(string q, int max) => FindApps(q).Take(max).ToList();
+    /// <summary>
+    /// Apps and Control Panel entries matching <paramref name="q"/>, best matches first (used by the taskbar search pane).
+    /// See <see cref="Arrange"/>.
+    /// </summary>
+    public IReadOnlyList<AppEntry> Find(string q, int max) => Arrange(FindApps(q), q, max);
+
+    /// <summary>
+    /// At most <paramref name="max"/> results: the apps first, then Control Panel entries, as Windows 10 showed both. Up to
+    /// three places are kept for Control Panel entries whose name, or a word in it, starts with the query, so a long list
+    /// of apps cannot push them out; an entry that merely contains the query never takes an app's place.
+    /// </summary>
+    internal static List<AppEntry> Arrange(IReadOnlyList<AppEntry> hits, string q, int max)
+    {
+        var apps = hits.Where(a => !a.IsControlPanel).ToList();
+        var panel = hits.Where(a => a.IsControlPanel).ToList();
+        int kept = Math.Min(3, panel.Count(c => c.Rank(q) <= AppEntry.WordStart));
+        return apps.Take(max - kept).Concat(panel).Take(max).ToList();
+    }
+
+    /// <summary>Raised when new Control Panel entries have been read, so an open search can show them.</summary>
+    public event Action? SearchSourcesChanged;
+
+    List<AppEntry> _controlPanel = new();
+    long _controlPanelDue;          // Environment.TickCount64 from which the list may be read (again); 0 = at the first search
+    bool _readingControlPanel;
+    int _controlPanelFailures;      // reads that failed in a row (counted up to three)
+    int _controlPanelNotes;         // problems noted in crash.log this run (at most three)
+
+    /// <summary>
+    /// Reads Windows' Control Panel items and tasks (ControlPanelIndex, in a helper process) the first time anything is
+    /// searched, and again at a search once the list is over an hour old, so newly installed entries turn up. A failed read
+    /// keeps the previous list and is tried again 5 minutes later, then 15, then hourly (<see cref="AfterControlPanelRead"/>).
+    /// Nothing is read before the first search.
+    /// (Times come from the system's tick count: a clock change or daylight saving does not move them.)
+    /// </summary>
+    void EnsureControlPanel()
+    {
+        if (_readingControlPanel || Environment.TickCount64 < _controlPanelDue) return;
+        _readingControlPanel = true;
+        new System.Threading.Thread(() =>
+        {
+            ControlPanelIndex.Result read;
+            try { read = ControlPanelIndex.Load(); }   // waits for the helper: never on the UI thread
+            catch (Exception ex) { read = ControlPanelIndex.Result.Fail(ex.GetType().Name + ": " + ex.Message); }
+            Dispatcher.BeginInvoke(() => TakeControlPanel(read));
+        }) { IsBackground = true, Name = "Control Panel index" }.Start();
+    }
+
+    void TakeControlPanel(ControlPanelIndex.Result read)
+    {
+        _readingControlPanel = false;
+        bool failed = read.Failure != null;
+        (_controlPanelFailures, var wait) = AfterControlPanelRead(_controlPanelFailures, failed);
+        _controlPanelDue = Environment.TickCount64 + wait;
+        if (ControlPanelNote(read) is { } note && _controlPanelNotes++ < 3) CrashLog.Note(note);
+        if (failed || SameEntries(_controlPanel, read.Entries)) return;   // nothing new: open results stay exactly as they are
+        _controlPanel = read.Entries;
+        if (IsVisible && Search.Text.Trim() is { Length: > 0 } q) ShowList(q, keepSelected: (Apps.SelectedItem as Row)?.App?.Path);
+        SearchSourcesChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// After a read: how many have now failed in a row, and how long until the next may start. A read that worked is repeated
+    /// an hour later; a failed one after 5 minutes, then 15, then hourly, so a helper that always hangs costs at most 20
+    /// seconds an hour.
+    /// </summary>
+    internal static (int Failures, long WaitMs) AfterControlPanelRead(int failuresBefore, bool failed)
+    {
+        int failures = failed ? Math.Min(failuresBefore + 1, 3) : 0;
+        return (failures, failures switch { 1 => 5 * 60_000, 2 => 15 * 60_000, _ => 60 * 60_000 });
+    }
+
+    /// <summary>
+    /// What crash.log says about a read that failed or met a folder problem, or null for one that did neither. A failed read
+    /// carries the folders' problems (with Windows' error codes), the counts and the first entries left out as well.
+    /// </summary>
+    internal static string? ControlPanelNote(ControlPanelIndex.Result read)
+    {
+        if (read.Failure == null && read.Problems.Count == 0) return null;
+        var parts = new List<string>();
+        if (read.Failure != null) parts.Add(read.Failure);
+        parts.AddRange(read.Problems.Take(5));
+        if (read.Failure == null || read.Listed > 0 || read.Dropped.Count > 0) parts.Add(read.Counts);
+        if (read.Dropped.Count > 0)
+            parts.Add("left out: " + string.Join(", ", read.Dropped.Take(3)) + (read.Dropped.Count > 3 ? $" and {read.Dropped.Count - 3} more" : ""));
+        return $"search: Control Panel entries were {(read.Failure != null ? "not read" : "read in part")} ({string.Join("; ", parts)})";
+    }
+
+    internal static bool SameEntries(List<AppEntry> a, List<AppEntry> b) =>
+        a.Count == b.Count && a.Zip(b).All(p => p.First.Path == p.Second.Path && p.First.Name == p.Second.Name && p.First.IconSource == p.Second.IconSource);
 
     /// <summary>
     /// Apps whose name or executable name matches <paramref name="q"/>, best matches first; then, if the text is
-    /// something the Run box could start and no listed app already is that program, that program too.
+    /// something the Run box could start and no listed app already is that program, that program too; then the
+    /// Control Panel items and tasks whose name matches ("environment" finds "Edit the system environment variables").
     /// </summary>
-    IEnumerable<AppEntry> FindApps(string q)
+    List<AppEntry> FindApps(string q)
     {
-        var hits = _all.Where(a => a.Matches(q))
-                       .OrderBy(a => a.Rank(q)).ThenBy(a => a.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
+        EnsureControlPanel();
+        var hits = Ranked(_all, q);
         if (AppEntry.FromCommand(q) is { } cmd &&
             !hits.Any(h => h.Name.Equals(cmd.Name, StringComparison.OrdinalIgnoreCase) ||
                            (h.Target != null && h.Target.Equals(cmd.Path, StringComparison.OrdinalIgnoreCase))))
             hits.Add(cmd);
+        hits.AddRange(Ranked(_controlPanel, q));
         return hits;
     }
+
+    /// <summary>The entries that match <paramref name="q"/>, best match first, then by name (AppEntry.Rank, worked out once each).</summary>
+    static List<AppEntry> Ranked(IEnumerable<AppEntry> entries, string q) =>
+        entries.Select(a => (App: a, Rank: a.Rank(q))).Where(x => x.Rank < AppEntry.NoMatch)
+               .OrderBy(x => x.Rank).ThenBy(x => x.App.Name, StringComparer.CurrentCultureIgnoreCase)
+               .Select(x => x.App).ToList();
 
     /// <summary>Launches an app exactly as a click in the menu would (usage count, menu closes).</summary>
     public void Launch(AppEntry a) => LaunchApp(a);
@@ -615,9 +939,18 @@ public partial class StartMenu : Window
         if (_movingGroup != null) EndGroupMove();
         if (_drag || _pressed != null) CancelDrag();
         _railHover?.Stop();
+        _railPress = false;
+        // A press or click under way ends with Start: its release cannot act next time.
+        _pressRow = null; _rightPressRow = null; _listApp = null;
+        _dismissing = 0; _dismissal = null; s_menuClickAway = null; _menuClosedAt = null;
         SetRail(false, animate: false);   // the strip starts closed next time
         foreach (var g in _groups) CloseFolder(g);   // and folders closed
         FinishLandings();
+        // A group or folder name being typed is kept. Closing Start raises no LostFocus, and a press on the strip no longer
+        // moves the focus (OnRailPreviewFocus), so the name's save (OnGroupNameLostFocus) waited for the next opening: an
+        // app list rebuilt meanwhile (ApplyApps, below or while Start is closed) put the old name back, as did an ended
+        // process. This moves no focus.
+        if (FocusManager.GetFocusedElement(this) is TextBox t && t != Search) SaveTiles();
         _hiddenAt = DateTime.Now;
         base.Hide();
         HideJumpGrid();
@@ -630,6 +963,10 @@ public partial class StartMenu : Window
             ApplyApps(apps);
         }
         else if (_openFolders.Count > 0) { _openFolders.Clear(); ShowList(""); }   // folders start closed next time
+        // And nothing stays chosen: Down then goes to the first app and Enter does nothing, as in Windows 10. (When nothing
+        // above had rebuilt the list, the row last highlighted or clicked stayed chosen: Down jumped back to it, and Enter
+        // would start it.)
+        Apps.SelectedItem = null;
         MemoryTrim.Schedule();
     }
 
@@ -646,6 +983,1202 @@ public partial class StartMenu : Window
         await Task.Delay(1200);
         Hide();
         await Task.Delay(300);
+    }
+
+    /// <summary>
+    /// Probes only: types <paramref name="text"/> into the off-screen menu and times it until the results are laid
+    /// out and drawn (the rows on view read their icons then), and counts the rows WPF actually made.
+    /// </summary>
+    internal async Task<string> ProbeTimedSearchAsync(string text)
+    {
+        Place(Screens.Primary, top: false);
+        Win.SetWindowPos(Hwnd, 0, -32000, -32000, 0, 0, 0x1 | 0x4 | 0x10);
+        ShowActivated = false;
+        Show();
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        Search.Text = text;
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        long ms = sw.ElapsedMilliseconds;
+        int made = Enumerable.Range(0, _rows.Count).Count(i => Apps.ItemContainerGenerator.ContainerFromIndex(i) != null);
+        var result = $"{ms} ms, {_rows.Count} results ({_rows.Count(r => r.App?.IsControlPanel == true)} Control Panel), {made} rows made";
+        Hide();
+        await Task.Delay(300);
+        return result;
+    }
+
+    /// <summary>
+    /// Probes only: puts <paramref name="text"/> in the off-screen menu's search box (empty: the full list) with the
+    /// box focused, as when the user types, and sends each key as Windows does (PreviewKeyDown, then KeyDown unless that
+    /// was handled) to whatever has the focus. Returns the list's rows, and the highlighted row after each key followed by
+    /// the part of the menu that has the focus; and, for a look at the scrolling, where the list stood after each key.
+    /// </summary>
+    internal async Task<(IReadOnlyList<Row> Rows, int Visible, string Steps, string View)> ProbeKeysAsync(string text, params Key[] keys)
+    {
+        Place(Screens.Primary, top: false);
+        Win.SetWindowPos(Hwnd, 0, -32000, -32000, 0, 0, 0x1 | 0x4 | 0x10);
+        ShowActivated = false;
+        Show();
+        Search.Text = text;
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        // The keyboard focus as Toggle gives it (local to this thread: the window is never brought to the front), so that
+        // WPF's own reactions to it run as in use (a row that takes it is scrolled into view); else the logical focus.
+        if (!Search.Focus()) FocusManager.SetFocusedElement(this, Search);
+        if (Apps.Items.Count > 0) Apps.ScrollIntoView(Apps.Items[0]);   // at the top, as Start opens
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        var rows = _rows.ToList();
+        int visible = (int)(FindScroller(Apps)?.ViewportHeight ?? 0);   // rows on one screen (the list scrolls by rows)
+        var steps = new List<string> { ProbeHighlighted() };
+        var view = new List<string> { "at first: " + ProbeView() };
+        foreach (var k in keys)
+        {
+            ProbeSendKey(k);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            steps.Add($"{k}: {ProbeHighlighted()}");
+            view.Add($"{k}: {ProbeView()}");
+        }
+        var focused = FocusManager.GetFocusedElement(this) as DependencyObject;
+        var where = focused == Search ? "the search box has the focus"
+                  : focused != null && (focused == Apps || ItemsControl.ContainerFromElement(Apps, focused) != null) ? "the list has the focus"
+                  : "the focus is elsewhere";
+        (IReadOnlyList<Row> Rows, int Visible, string Steps, string View) result =
+            (rows, visible, $"{string.Join(", ", steps)}; {where}", string.Join("; ", view));
+        Hide();
+        await Task.Delay(300);
+        return result;
+    }
+
+    /// <summary>Probes only: sends <paramref name="k"/> as Windows does (PreviewKeyDown, then KeyDown unless that was handled) to what has the focus.</summary>
+    void ProbeSendKey(Key k) => ProbeSendKeyTo(FocusManager.GetFocusedElement(this) as UIElement ?? Search, k);
+
+    /// <summary>Probes only: sends <paramref name="k"/> as Windows does (PreviewKeyDown, then KeyDown unless that was handled) to <paramref name="target"/>.</summary>
+    void ProbeSendKeyTo(UIElement target, Key k)
+    {
+        var source = PresentationSource.FromVisual(target);
+        var preview = new KeyEventArgs(Keyboard.PrimaryDevice, source, 0, k) { RoutedEvent = Keyboard.PreviewKeyDownEvent };
+        target.RaiseEvent(preview);
+        if (!preview.Handled) target.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, source, 0, k) { RoutedEvent = Keyboard.KeyDownEvent });
+    }
+
+    /// <summary>
+    /// Probes only: while set, <see cref="LaunchApp"/> (rows, search results, tiles) notes its app in <see cref="ProbeStarted"/>
+    /// instead of starting it, and an entry of the Power or account panel notes its name in <see cref="ProbeChosen"/> instead
+    /// of carrying it out, and a context menu is counted in <see cref="ProbeMenus"/> instead of opening. Other launches (the
+    /// strip's folders and Settings) are not guarded: the probes send no key to them. The tiles are not saved meanwhile either
+    /// (<see cref="SaveTiles"/>), so the development copy's state.json stays as it was.
+    /// </summary>
+    internal bool ProbeNoLaunch;
+    /// <summary>Probes only: how often <see cref="SaveTiles"/> was asked to save (counted even while <see cref="ProbeNoLaunch"/> keeps it from writing).</summary>
+    internal int ProbeTileSaves;
+    /// <summary>Probes only: what Start would have started last while <see cref="ProbeNoLaunch"/> was set.</summary>
+    internal AppEntry? ProbeStarted;
+    /// <summary>Probes only: the panel entry that would have been carried out last while <see cref="ProbeNoLaunch"/> was set.</summary>
+    internal string? ProbeChosen;
+    /// <summary>Probes only: how many context menus would have opened while <see cref="ProbeNoLaunch"/> was set (none is opened: <see cref="OpenPopup"/>).</summary>
+    internal int ProbeMenus;
+    /// <summary>Probes only: the context menu built last while <see cref="ProbeNoLaunch"/> was set (built, never opened).</summary>
+    internal ContextMenu? ProbeMenu;
+    /// <summary>Probes only: the close that OpenPopup builds for the outside-click guard, for <see cref="ProbeMenu"/>.</summary>
+    internal Action? ProbeMenuClose;
+    /// <summary>Probes only: stands in for <see cref="ProbeMenu"/> being open (<see cref="MenuOpen"/>).</summary>
+    internal bool ProbeMenuOpen;
+
+    /// <summary>Probes only: opens the off-screen menu with <paramref name="text"/> in its search box (empty: the full list), the box focused.</summary>
+    async Task ProbeOpenAsync(string text)
+    {
+        Place(Screens.Primary, top: false);
+        Win.SetWindowPos(Hwnd, 0, -32000, -32000, 0, 0, 0x1 | 0x4 | 0x10);
+        ShowActivated = false;
+        Show();
+        Search.Text = text;
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        if (!Search.Focus()) FocusManager.SetFocusedElement(this, Search);
+        if (Apps.Items.Count > 0) Apps.ScrollIntoView(Apps.Items[0]);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+    }
+
+    /// <summary>Probes only: moves the focus as Shift+Tab (<paramref name="d"/> Previous) or an arrow key would, with WPF's own MoveFocus.</summary>
+    async Task ProbeMoveAsync(FocusNavigationDirection d)
+    {
+        (Keyboard.FocusedElement as UIElement ?? FocusManager.GetFocusedElement(this) as UIElement)?.MoveFocus(new TraversalRequest(d));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+    }
+
+    /// <summary>Probes only: what has the focus, in words (rows by number; no names of the PC's own apps or accounts).</summary>
+    string ProbeWhere(IList<Row> rows)
+    {
+        var at = FocusManager.GetFocusedElement(this);
+        return at == Search ? "the search box" : at == Apps ? "the list" : at == _powerButton ? "Power" : at == _userButton ? "the account button"
+             : at is ListBoxItem { DataContext: Row r } ? $"row {rows.IndexOf(r) + 1}"
+             : at is Button h && RailTop.Children.Contains(h) ? "the hamburger"
+             : at is Button b && RailBottom.Children.Contains(b) ? "another strip button"
+             : at is Button p && RailPanelItems.Children.Contains(p) ? "a panel entry"
+             : at is Visual v && TilesArea.IsAncestorOf(v) ? "the tile area"
+             : at?.GetType().Name ?? "nothing";
+    }
+
+    /// <summary>
+    /// Probes only: Enter in the off-screen menu, after <paramref name="text"/> is put in its search box (empty: the full list),
+    /// Down is pressed <paramref name="downs"/> times and the focus is moved back <paramref name="backs"/> times as Shift+Tab
+    /// moves it; then, if <paramref name="focus"/> says so, the focus is put on "the list" itself, "the hamburger" or "the
+    /// account button" directly, or, the focus left where it is, the strip is opened: "the strip held open" as a click on the
+    /// hamburger opens it, "the strip opened by the pointer" as resting the pointer on it does. Returns the list's rows, and
+    /// where the focus then was followed by what Enter did: what it would have started (nothing is started), which panel of
+    /// the strip is open, and the highlighted row. Enter is sent only to the search box, the list, Power, the hamburger or the
+    /// account button, never with a panel of the strip open and never without <see cref="ProbeNoLaunch"/>; otherwise it is
+    /// not sent, and the result says so.
+    /// </summary>
+    internal async Task<(IReadOnlyList<Row> Rows, string Result)> ProbeEnterAsync(string text, int downs, int backs, string? focus = null)
+    {
+        if (!ProbeNoLaunch) return (_rows.ToList(), "Enter not sent: ProbeNoLaunch is off");
+        await ProbeOpenAsync(text);
+        for (int i = 0; i < downs; i++) { ProbeSendKey(Key.Down); await Dispatcher.Yield(DispatcherPriority.ApplicationIdle); }
+        for (int i = 0; i < backs; i++) await ProbeMoveAsync(FocusNavigationDirection.Previous);
+        var hamburger = RailTop.Children.OfType<Button>().FirstOrDefault();
+        if (focus == "the list") Apps.Focus();
+        else if (focus == "the hamburger") hamburger?.Focus();
+        else if (focus == "the account button") _userButton?.Focus();
+        else if (focus == "the strip held open") ToggleRail();
+        else if (focus == "the strip opened by the pointer") SetRail(true);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        var rows = _rows.ToList();
+        var at = FocusManager.GetFocusedElement(this);
+        var where = ProbeWhere(rows);
+        string result;
+        if (_panel != RailPanelKind.None ||
+            !(at == Search || at == Apps || at == _powerButton || at == _userButton || (hamburger != null && at == hamburger) ||
+              at is ListBoxItem li && ItemsControl.ItemsControlFromItemContainer(li) == Apps))
+            result = $"the focus on {where}; Enter not sent";
+        else
+        {
+            ProbeStarted = null;
+            ProbeSendKey(Key.Enter);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            int started = ProbeStarted is { } a ? rows.FindIndex(x => x.App == a) : -1;
+            result = $"the focus on {where}; Enter: " +
+                     (ProbeStarted == null ? "nothing started" : started >= 0 ? $"would start row {started + 1}" : "would start an entry not in the list") +
+                     (_panel switch { RailPanelKind.Power => ", the Power panel open", RailPanelKind.Account => ", the account panel open",
+                                      _ => _railExpanded ? ", the strip open" : ", no panel open" }) +
+                     (Apps.SelectedIndex < 0 ? ", no row highlighted" : $", row {Apps.SelectedIndex + 1} highlighted");
+        }
+        Hide();
+        await Task.Delay(300);
+        return (rows, result);
+    }
+
+    // ----- Start's strip from the keyboard and the mouse: a press, the focus frame, an open panel's keys -----
+
+    /// <summary>
+    /// Probes only: one check of Start's strip, by name (see SearchProbe.KeyChecks), in the off-screen menu opened with the
+    /// full list and the search box focused. Returns the list's rows, a count the check's expectation needs (the account
+    /// panel's entries for "an account panel taller than its room", else 0), and what happened step by step, ending with
+    /// whether anything would have been started or carried out. Runs only with <see cref="ProbeNoLaunch"/> set. The probe
+    /// raises nothing that could start or carry out anything:
+    /// - Enter or Space on an entry or another strip button: the window's PreviewKeyDown only, never delivered to the element.
+    /// - Enter in full: only on the hamburger, Power or the account button, with the keyboard focus checked to be on it, and
+    ///   with a panel open only on that panel's own button; or in the search box with no panel open.
+    /// - No click is raised. A press runs through WPF's button only on the hamburger or Power with nothing open and the real
+    ///   left button up (the button then captures and clicks nothing); elsewhere only the strip's own press handlers run.
+    /// Entries are named by place, never by text.
+    /// </summary>
+    internal async Task<(IReadOnlyList<Row> Rows, int Count, string Result)> ProbeStripAsync(string check)
+    {
+        if (!ProbeNoLaunch) return (_rows.ToList(), 0, "not run: ProbeNoLaunch is off");
+        ProbeStarted = null;
+        ProbeChosen = null;
+        var rows = new List<Row>();
+        int count = 0;
+        string result;
+        try
+        {
+            if (!await ProbeOpenFocusedAsync()) result = "not a result: the menu has no keyboard focus";
+            else
+            {
+                rows = _rows.ToList();
+                (result, count) = await ProbeStripCheckAsync(check, rows);
+                if (!result.StartsWith("not ", StringComparison.Ordinal)) result += "; " + ProbeOutcome();
+            }
+        }
+        finally { ProbeHover = null; ProbeSpaceDown = false; }
+        Hide();
+        await Task.Delay(300);
+        return (rows, count, result);
+    }
+
+    async Task<(string Result, int Count)> ProbeStripCheckAsync(string check, List<Row> rows)
+    {
+        const string noFocus = "not a result: the menu has no keyboard focus", noList = "not a result: Down did not reach the list",
+                     noStrip = "not a result: the strip did not open";
+        var steps = new List<string>();
+        var hamburger = RailTop.Children.OfType<Button>().First();
+        switch (check)
+        {
+            case "a press":   // point 6, through WPF's own routing of a press
+                if (!await ProbeDownAsync()) return (noList, 0);
+                foreach (var (b, name) in new[] { (hamburger, "the hamburger"), (_powerButton!, "Power") })
+                {
+                    if (ProbePressFull(b) is { } why)
+                    {
+                        if (why.StartsWith("not a result", StringComparison.Ordinal)) return (why, 0);
+                        steps.Add($"a press on {name}: {why}");
+                        break;
+                    }
+                    await ProbeIdle();
+                    steps.Add($"a press on {name}: the focus on {ProbeAt(rows)}, {ProbeFrames(rows)}, {ProbeState()}");
+                }
+                await ProbeNavigateAsync(Key.Tab, back: true);
+                steps.Add($"Shift+Tab: {ProbeAt(rows)}");
+                break;
+
+            case "a press slid off":   // point 6, with a panel open
+                if (!await ProbeDownAsync()) return (noList, 0);
+                ShowPowerPanel();   // as a click on Power opens it
+                if (!await ProbeWaitStripAsync()) return (noStrip, 0);
+                steps.Add($"{ProbeState()}, the focus on {ProbeAt(rows)}");
+                ProbePressDirect(LastEntry());
+                await ProbeIdle();
+                steps.Add($"a press slid off the last entry: the focus on {ProbeAt(rows)}, {ProbeFrames(rows)}, {ProbeState()}");
+                if (!await ProbeOpenFocusedAsync()) return (noFocus, 0);
+                ProbePressDirect(_userButton!);
+                await ProbeIdle();
+                steps.Add($"opened again, a press slid off the account button: the focus on {ProbeAt(rows)}, {ProbeFrames(rows)}, {ProbeState()}");
+                break;
+
+            case "Power from the keyboard":   // points 7 and 10
+                if (!await ProbeDownAsync()) return (noList, 0);
+                await ProbeNavigateAsync(Key.Tab, back: true);
+                steps.Add($"Shift+Tab: {ProbeAt(rows)}{ProbeDotted()}");
+                if (!await ProbeEnterOnAsync(_powerButton!)) { steps.Add("stopped: Enter not sent"); break; }
+                steps.Add($"Enter: {ProbeState()}, the focus on {ProbeAt(rows, false)}");
+                await ProbeNavigateAsync(Key.Up);
+                steps.Add($"Up at once: {ProbeAt(rows, false)}");
+                await ProbeNavigateAsync(Key.Down);
+                steps.Add($"Down: {ProbeAt(rows, false)}");
+                if (!await ProbeWaitStripAsync()) { steps.Add("stopped: the strip did not open"); break; }
+                steps.Add($"once open: {ProbeAt(rows)}");
+                await ProbeNavigateAsync(Key.Up);
+                steps.Add($"Up: {ProbeAt(rows)}{ProbeDotted()}");
+                steps.Add($"Enter there: {await ProbeKeyHereAsync(Key.Enter)}");
+                foreach (var (k, back, label) in new[] { (Key.Down, false, "Down"), (Key.Down, false, "Down"), (Key.Up, false, "Up"),
+                                                         (Key.Tab, false, "Tab"), (Key.Tab, true, "Shift+Tab"), (Key.Left, false, "Left"),
+                                                         (Key.Right, false, "Right"), (Key.Up, false, "Up"), (Key.Tab, false, "Tab") })
+                {
+                    await ProbeNavigateAsync(k, back);
+                    steps.Add($"{label}: {ProbeAt(rows)}");
+                }
+                steps.Add(await ProbeEscAsync(rows));
+                if (!await ProbeEnterOnAsync(_powerButton!)) { steps.Add("stopped: Enter not sent"); break; }
+                steps.Add($"Enter: {ProbeState()}");
+                if (!await ProbeEnterOnAsync(_powerButton!)) { steps.Add("stopped: Enter not sent"); break; }
+                steps.Add($"Enter: {ProbeState()}");
+                steps.Add(Apps.SelectedIndex < 0 ? "no row highlighted" : $"row {Apps.SelectedIndex + 1} highlighted");
+                break;
+
+            case "the account panel":
+                if (!await ProbeDownAsync()) return (noList, 0);
+                _userButton!.Focus();
+                await ProbeIdle();
+                steps.Add($"the account button focused: {ProbeAt(rows)}");
+                if (!await ProbeEnterOnAsync(_userButton)) { steps.Add("stopped: Enter not sent"); break; }
+                steps.Add($"Enter: {ProbeState()}, the focus on {ProbeAt(rows, false)}");
+                if (!await ProbeWaitStripAsync()) { steps.Add("stopped: the strip did not open"); break; }
+                if (!Entries().All(ProbeWhollyShown)) return ("not a result: an entry of the account panel is cut off at this height", 0);
+                foreach (var (k, label) in new[] { (Key.Up, "Up"), (Key.Down, "Down"), (Key.Down, "Down"), (Key.Tab, "Tab"), (Key.Right, "Right") })
+                {
+                    await ProbeNavigateAsync(k);
+                    steps.Add($"{label}: {ProbeAt(rows)}");
+                }
+                steps.Add(await ProbeEscAsync(rows));
+                break;
+
+            case "from outside a panel":   // point 10: Tab and Shift+Tab from the list never reach an entry
+                if (!await ProbeDownAsync()) return (noList, 0);
+                ShowPowerPanel();
+                if (!await ProbeWaitStripAsync()) return (noStrip, 0);
+                steps.Add($"{ProbeState()}: Enter on the row: {await ProbeKeyHereAsync(Key.Enter)}");
+                await ProbeNavigateAsync(Key.Tab, back: true);
+                steps.Add($"Shift+Tab from the row: {ProbeAt(rows)}");
+                await ProbeNavigateAsync(Key.Tab);
+                steps.Add($"Tab: {ProbeAt(rows)}");
+                if (!await ProbeOpenFocusedAsync()) return (noFocus, 0);
+                if (!await ProbeDownAsync()) return (noList, 0);
+                ShowAccountPanel();
+                if (!await ProbeWaitStripAsync()) { steps.Add("stopped: the strip did not open"); break; }
+                await ProbeNavigateAsync(Key.Tab, back: true);
+                steps.Add($"{ProbeState()}: Shift+Tab from the row: {ProbeAt(rows)}");
+                break;
+
+            case "typing closes the strip":
+                ToggleRail();         // as a click on the hamburger opens it
+                Search.Text = "e";    // as typing puts it there
+                await ProbeIdle();
+                steps.Add($"the strip held open, typing: {ProbeState()}, the focus on {ProbeAt(rows)}");
+                steps.Add($"Enter: {await ProbeEnterInSearchAsync()}");
+                ProbeStarted = null;   // this one was asked for, with the results in view; the check's own record is of starts nobody asked for
+                if (!await ProbeOpenFocusedAsync()) return (noFocus, 0);
+                SetRail(true);        // as resting the pointer on it opens it
+                Search.Text = "e";
+                await ProbeIdle();
+                steps.Add($"the strip opened by the pointer, typing: {ProbeState()}");
+                if (!await ProbeOpenFocusedAsync()) return (noFocus, 0);
+                ShowPowerPanel();     // as a click on Power opens it: the focus stays in the search box
+                Search.Text = "e";
+                await ProbeIdle();
+                steps.Add($"the Power panel open, typing: {ProbeState()}, the focus on {ProbeAt(rows)}");
+                steps.Add($"Enter: {await ProbeEnterInSearchAsync()}");
+                Search.Text = "ex";
+                await ProbeIdle();
+                steps.Add($"a second letter: {ProbeState()}");
+                // From the second change on, Start is a search with its results in view, and Enter acts on them (the
+                // design's accepted boundary).
+                steps.Add($"Enter: {await ProbeEnterInSearchAsync()}");
+                ProbeStarted = null;   // asked for, with the results in view
+                break;
+
+            case "letters typed on the strip":
+                if (!await ProbeDownAsync()) return (noList, 0);
+                await ProbeNavigateAsync(Key.Tab, back: true);
+                if (!await ProbeEnterOnAsync(_powerButton!)) { steps.Add("stopped: Enter not sent"); break; }
+                await ProbeNavigateAsync(Key.Up);
+                steps.Add($"{ProbeAt(rows, false)}, typing \"n\": {await ProbeTypedAsync("n", rows)}");
+                steps.Add($"Enter: {await ProbeEnterInSearchAsync()}");
+                if (Keyboard.FocusedElement == Search)   // the next letter, typed in the box (a change of its text, as typing makes)
+                {
+                    Search.SelectedText = "o";
+                    Search.Select(Search.SelectionStart + Search.SelectionLength, 0);
+                    await ProbeIdle();
+                }
+                steps.Add($"typing \"o\": {ProbeState()}, the focus on {ProbeAt(rows)}, which reads \"{Search.Text}\"");
+                if (!await ProbeOpenFocusedAsync()) return (noFocus, 0);
+                if (!await ProbeDownAsync()) return (noList, 0);
+                await ProbeNavigateAsync(Key.Tab, back: true);
+                steps.Add($"{ProbeAt(rows, false)}, typing \"n\": {await ProbeTypedAsync("n", rows)}");
+                break;
+
+            case "held keys":
+                if (!await ProbeDownAsync()) return (noList, 0);
+                await ProbeNavigateAsync(Key.Tab, back: true);
+                steps.Add($"{ProbeAt(rows, false)}: Enter held: {await ProbeKeyHereAsync(Key.Enter, held: true)}");
+                steps.Add($"Space held: {await ProbeKeyHereAsync(Key.Space, held: true)}");
+                if (!await ProbeEnterOnAsync(_powerButton!)) { steps.Add("stopped: Enter not sent"); break; }
+                steps.Add($"Enter: {ProbeState()}");
+                ProbeSpaceDown = true;
+                await ProbeNavigateAsync(Key.Up);
+                ProbeSpaceDown = false;
+                steps.Add($"Up with Space held down: {ProbeAt(rows, false)}");
+                // As if Space had pressed the last entry and is still down: each key Start takes there lets the entry go (the
+                // focus goes to Power). Space is up again before each Up back to the entry, which it would otherwise block.
+                foreach (var k in new[] { Key.Up, Key.Down, Key.Left, Key.Right, Key.Tab, Key.Enter })
+                {
+                    await ProbeNavigateAsync(Key.Up);
+                    steps.Add($"Up: {ProbeAt(rows, false)}");
+                    ProbeSpaceDown = true;
+                    if (k == Key.Enter) await ProbeKeyHereAsync(Key.Enter);   // the window's PreviewKeyDown only
+                    else await ProbeNavigateAsync(k);
+                    ProbeSpaceDown = false;
+                    steps.Add($"{(k == Key.Enter ? "Enter" : k.ToString())} on it with Space held down: {ProbeAt(rows, false)}");   // (Key.Enter is also Key.Return)
+                }
+                await ProbeNavigateAsync(Key.Up);
+                steps.Add($"Up: {ProbeAt(rows, false)}");
+                steps.Add($"Space held: {await ProbeKeyHereAsync(Key.Space, held: true)}");
+                steps.Add($"Space: {await ProbeKeyHereAsync(Key.Space)}");
+                break;
+
+            case "the pointer on another entry":
+                if (!await ProbeDownAsync()) return (noList, 0);
+                await ProbeNavigateAsync(Key.Tab, back: true);
+                if (!await ProbeEnterOnAsync(_powerButton!)) { steps.Add("stopped: Enter not sent"); break; }
+                if (!await ProbeWaitStripAsync()) return (noStrip, 0);
+                if (Entries().Count < 2) return ("not a result: the Power panel has fewer than two entries", 0);
+                await ProbeNavigateAsync(Key.Up);
+                steps.Add($"Up: {ProbeAt(rows)}");
+                foreach (var (over, name) in new (Button?, string)[] { (FirstEntry(), "on the first entry"), (_powerButton, "on Power"),
+                                                                        (hamburger, "on the hamburger"), (LastEntry(), "on the last entry"), (null, "elsewhere") })
+                {
+                    ProbeHover = over;
+                    steps.Add($"the pointer {name}: Space: {await ProbeKeyHereAsync(Key.Space)}");
+                }
+                ProbeHover = null;
+                break;
+
+            case "an account panel taller than its room":
+            {
+                ShowAccountPanel();
+                int n = Entries().Count, folders = RailBottom.Children.Count - 2;
+                SetRail(false, animate: false);
+                // A menu just too low for the panel's last entry. The panel (10 + 40 per entry high) ends at the account button's
+                // top, 48 per strip button above the strip's bottom, and its list 5 above that: the last entry shows 10 of its 40.
+                Height = 48 * (folders + 2) + 40 * n - 20;
+                UpdateLayout();
+                _userButton!.Focus();
+                await ProbeIdle();
+                if (!await ProbeEnterOnAsync(_userButton)) { steps.Add("stopped: Enter not sent"); return (string.Join("; ", steps), n); }
+                if (!await ProbeWaitStripAsync()) return (noStrip, n);
+                var entries = Entries();
+                if (entries.Count != n || ProbeWhollyShown(entries[^1]) || !entries.Take(n - 1).All(ProbeWhollyShown))
+                    return (FormattableString.Invariant(
+                        $"not a result: the panel did not lose exactly its last entry (entries at {string.Join(", ", entries.Select(b => Math.Round(b.TranslatePoint(default, Rail).Y)))}, the account button at {Math.Round(_userButton.TranslatePoint(default, Rail).Y)}; the strip {Rail.ActualHeight:0} high; {n} entries, {folders} folders)"), n);
+                steps.Add("the account panel open with its last entry cut off");
+                foreach (var (k, label) in new[] { (Key.Up, "Up"), (Key.Down, "Down"), (Key.Down, "Down") })
+                {
+                    await ProbeNavigateAsync(k);
+                    steps.Add($"{label}: {ProbeAt(rows, false)}");
+                }
+                return (string.Join("; ", steps), n);
+            }
+
+            case "a click on Power with the keyboard on another strip button":
+                _userButton!.Focus();
+                await ProbeIdle();
+                steps.Add($"the account button focused: {ProbeAt(rows)}");
+                ShowPowerPanel();   // as a click on Power opens it (its press left the focus where it was)
+                await ProbeIdle();
+                steps.Add($"Power's panel opened: the focus on {ProbeAt(rows, false)}");
+                break;
+
+            case "a press during a rename":
+                if (ProbeFind<TextBox>(TilesArea) is not { } nameBox) return ("not a result: no group name box", 0);
+                nameBox.Focus();
+                await ProbeIdle();
+                steps.Add($"the focus on {ProbeAt(rows)}");
+                int saves = ProbeTileSaves;
+                ProbePressDirect(_powerButton!);
+                await ProbeIdle();
+                steps.Add($"a press on Power: the focus on {ProbeAt(rows)}, {ProbeFrames(rows)}, {ProbeState()}");
+                Hide();   // as a strip action, Esc or a click away closes Start: the name being typed is saved then
+                await ProbeIdle();
+                steps.Add($"closing Start: the tiles saved {(ProbeTileSaves - saves == 1 ? "once" : $"{ProbeTileSaves - saves} times")}");
+                break;
+
+            default:
+                return ($"not run: no check named \"{check}\"", 0);
+        }
+        return (string.Join("; ", steps), 0);
+    }
+
+    async Task ProbeIdle() => await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+
+    List<Button> Entries() => RailPanelItems.Children.OfType<Button>().ToList();
+    Button FirstEntry() => Entries()[0];
+    Button LastEntry() => Entries()[^1];
+
+    /// <summary>Probes only: (re)opens the off-screen menu with the full list; false unless the search box then holds the keyboard focus.</summary>
+    async Task<bool> ProbeOpenFocusedAsync()
+    {
+        if (IsVisible) { Hide(); await Task.Delay(300); }
+        await ProbeOpenAsync("");
+        return Keyboard.FocusedElement == Search;
+    }
+
+    /// <summary>Probes only: Down from the search box, into the list at its first app; false unless a row then holds the keyboard focus.</summary>
+    async Task<bool> ProbeDownAsync()
+    {
+        ProbeSendKeyTo(Search, Key.Down);
+        await ProbeIdle();
+        return Keyboard.FocusedElement is ListBoxItem;
+    }
+
+    /// <summary>
+    /// Probes only: Enter in full on <paramref name="b"/>, which must be the hamburger, Power or the account button and hold
+    /// the keyboard focus; with a panel open, only if it is that panel's own button. False if not sent.
+    /// </summary>
+    async Task<bool> ProbeEnterOnAsync(Button b)
+    {
+        if (Keyboard.FocusedElement != b || !(b == _powerButton || b == _userButton || RailTop.Children.Contains(b))) return false;
+        if (_panel != RailPanelKind.None && b != PanelButton()) return false;
+        ProbeSendKeyTo(b, Key.Enter);
+        await ProbeIdle();
+        return true;
+    }
+
+    /// <summary>
+    /// Probes only: Enter in full in the search box, only while it holds the keyboard focus and no panel is open; then what it
+    /// would have started (nothing is started), by its row in the list as it is then.
+    /// </summary>
+    async Task<string> ProbeEnterInSearchAsync()
+    {
+        if (Keyboard.FocusedElement != Search || _panel != RailPanelKind.None) return "not sent";
+        var results = _rows.ToList();
+        var before = ProbeStarted;
+        ProbeStarted = null;
+        ProbeSendKeyTo(Search, Key.Enter);
+        await ProbeIdle();
+        int k = ProbeStarted is { } a ? results.FindIndex(r => r.App == a) : -1;
+        var what = ProbeStarted == null ? "nothing started" : k >= 0 ? $"would start row {k + 1}" : "would start an entry not in the list";
+        ProbeStarted ??= before;
+        return what;
+    }
+
+    /// <summary>Probes only: Esc in full, only while a panel or the strip is open (it closes one of them); then what is open and where the focus is.</summary>
+    async Task<string> ProbeEscAsync(IList<Row> rows)
+    {
+        if (_panel == RailPanelKind.None && !_railExpanded) return "Esc not sent: nothing open";
+        ProbeSendKeyTo(Keyboard.FocusedElement as UIElement ?? Search, Key.Escape);
+        await ProbeIdle();
+        return $"Esc: {ProbeState()}, the focus on {ProbeAt(rows)}";
+    }
+
+    /// <summary>Probes only: waits up to a second for the strip to finish opening (it takes 160 ms); false if it does not.</summary>
+    async Task<bool> ProbeWaitStripAsync()
+    {
+        for (int i = 0; i < 20; i++)
+        {
+            await Task.Delay(50);
+            UpdateLayout();
+            if (Rail.ActualWidth >= RailOpenWidth - 0.5) { await ProbeIdle(); return true; }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Probes only: an arrow key or Tab (<paramref name="back"/>: Shift+Tab) on what holds the keyboard focus, as Windows sends
+    /// it: PreviewKeyDown, then KeyDown unless that was handled. If neither was handled, the focus moves as WPF's own keyboard
+    /// navigation moves it then (a raised key does not pass through it), so a key Start does not take behaves as in use.
+    /// </summary>
+    async Task ProbeNavigateAsync(Key k, bool back = false)
+    {
+        if (k is not (Key.Up or Key.Down or Key.Left or Key.Right or Key.Tab) || Keyboard.FocusedElement is not UIElement el) return;
+        var source = PresentationSource.FromVisual(el);
+        var preview = new KeyEventArgs(Keyboard.PrimaryDevice, source, 0, k) { RoutedEvent = Keyboard.PreviewKeyDownEvent };
+        el.RaiseEvent(preview);
+        bool handled = preview.Handled;
+        if (!handled)
+        {
+            var down = new KeyEventArgs(Keyboard.PrimaryDevice, source, 0, k) { RoutedEvent = Keyboard.KeyDownEvent };
+            el.RaiseEvent(down);
+            handled = down.Handled;
+        }
+        if (!handled)
+            el.MoveFocus(new TraversalRequest(k switch
+            {
+                Key.Up => FocusNavigationDirection.Up, Key.Down => FocusNavigationDirection.Down,
+                Key.Left => FocusNavigationDirection.Left, Key.Right => FocusNavigationDirection.Right,
+                _ => back ? FocusNavigationDirection.Previous : FocusNavigationDirection.Next,
+            }));
+        await ProbeIdle();
+    }
+
+    /// <summary>
+    /// Probes only: Enter or Space on what holds the keyboard focus, as Start's window sees it first: its PreviewKeyDown only,
+    /// never followed by a KeyDown, so the element itself never sees it and no button is pressed. <paramref name="held"/> marks
+    /// it as a repeat, as when the key is held down (through WPF's own internal KeyEventArgs.SetRepeat). Says whether Start
+    /// took it and what came of it.
+    /// </summary>
+    async Task<string> ProbeKeyHereAsync(Key k, bool held = false)
+    {
+        if (k is not (Key.Enter or Key.Space) || Keyboard.FocusedElement is not UIElement el) return "not raised";
+        var preview = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(el), 0, k) { RoutedEvent = Keyboard.PreviewKeyDownEvent };
+        if (held)
+        {
+            if (typeof(KeyEventArgs).GetMethod("SetRepeat", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic,
+                                               null, new[] { typeof(bool) }, null) is not { } setRepeat)
+                return "not raised: WPF's KeyEventArgs.SetRepeat was not found";
+            setRepeat.Invoke(preview, new object[] { true });
+            if (!preview.IsRepeat) return "not raised: the key could not be marked as held";
+        }
+        var (started, chosen) = (ProbeStarted, ProbeChosen);
+        ProbeStarted = null;
+        ProbeChosen = null;
+        el.RaiseEvent(preview);
+        await ProbeIdle();
+        var what = !preview.Handled ? "Start left it to the element (not delivered)"
+                 : ProbeStarted != null ? "Start took it and an app would have started"
+                 : ProbeChosen != null ? "Start took it and an entry would have been carried out"
+                 : "Start took it and did nothing";
+        ProbeStarted ??= started;   // the check's record of anything started or carried out stays
+        ProbeChosen ??= chosen;
+        return what;
+    }
+
+    /// <summary>
+    /// Probes only: a left press on the hamburger or Power as WPF routes a real one: PreviewMouseDown from the window down to
+    /// the button, then MouseDown back up unless the first was handled (WPF raises none then). The real left button is up,
+    /// so WPF's button asks for the keyboard focus but captures and clicks nothing. Only with nothing open (the window's press
+    /// handler reads the real pointer, elsewhere, and would close an open panel or strip), only on a button that acts on the
+    /// release, and only while the real left button is up. Returns null once raised; otherwise why not, as "not a result" only
+    /// when the real left button is down, else as a step the check records (and fails on).
+    /// </summary>
+    string? ProbePressFull(Button b)
+    {
+        if (Mouse.LeftButton != MouseButtonState.Released) return "not a result: the left mouse button is down";   // the user's mouse, not the menu
+        // The rest are the menu's own state: the check then fails, with the steps before kept.
+        if (!(b == _powerButton || RailTop.Children.Contains(b))) return "not raised: a press is raised only on the hamburger or Power";
+        if (b.ClickMode != ClickMode.Release) return "not raised: the button would act on the press itself";
+        if (_panel != RailPanelKind.None || _railExpanded) return "not raised: something is open";
+        var down = new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left) { RoutedEvent = Mouse.PreviewMouseDownEvent };
+        b.RaiseEvent(down);
+        if (down.Handled) return "the press was taken before the button";
+        b.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left) { RoutedEvent = Mouse.MouseDownEvent });
+        return null;
+    }
+
+    /// <summary>
+    /// Probes only: what a left press on a strip button or entry, slid off before release, does to the keyboard focus: the
+    /// strip's own handlers for the press, raised on the strip directly, around the focus WPF's button asks for first. WPF's
+    /// button itself does not run (nothing is captured or clicked), nor the window's press handler, which reads the real
+    /// pointer and would close an open panel.
+    /// </summary>
+    void ProbePressDirect(Button b)
+    {
+        Rail.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left) { RoutedEvent = PreviewMouseLeftButtonDownEvent });
+        b.Focus();
+        Rail.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left) { RoutedEvent = MouseLeftButtonDownEvent, Handled = true });
+    }
+
+    /// <summary>Probes only: the letter <paramref name="ch"/> typed on what holds the keyboard focus (PreviewTextInput, then TextInput unless handled); then what is open, where the focus is and what the search box reads.</summary>
+    async Task<string> ProbeTypedAsync(string ch, IList<Row> rows)
+    {
+        if (ch.Length != 1 || !char.IsLetter(ch[0]) || Keyboard.FocusedElement is not UIElement el) return "not typed";
+        var c = new TextComposition(InputManager.Current, el, ch);
+        var preview = new TextCompositionEventArgs(Keyboard.PrimaryDevice, c) { RoutedEvent = TextCompositionManager.PreviewTextInputEvent };
+        el.RaiseEvent(preview);
+        if (!preview.Handled) el.RaiseEvent(new TextCompositionEventArgs(Keyboard.PrimaryDevice, c) { RoutedEvent = TextCompositionManager.TextInputEvent });
+        await ProbeIdle();
+        return $"{ProbeState()}, the focus on {ProbeAt(rows)}, which reads \"{Search.Text}\"";
+    }
+
+    /// <summary>Probes only: what holds the keyboard focus, in words; on a strip button or entry, whether its frame shows (<paramref name="widths"/>: and how wide).</summary>
+    string ProbeAt(IList<Row> rows, bool widths = true)
+    {
+        var at = Keyboard.FocusedElement as DependencyObject;
+        return ProbeName(at, rows) + (at is Button b && (StripButtons().Contains(b) || IsEntry(b)) ? ProbeFrame(b, widths) : "");
+    }
+
+    /// <summary>Probes only: an element of the menu in words (rows by number, entries by place; no names of the PC's own apps or accounts).</summary>
+    string ProbeName(DependencyObject? at, IList<Row> rows) =>
+        at == null ? "nothing" : at == Search ? "the search box" : at == Apps ? "the list" : at == this ? "the window"
+        : at == _powerButton ? "Power" : at == _userButton ? "the account button"
+        : at is ListBoxItem { DataContext: Row r } ? $"row {rows.IndexOf(r) + 1}"
+        : at is Button h && RailTop.Children.Contains(h) ? "the hamburger"
+        : at is Button s && RailBottom.Children.Contains(s) ? $"strip button {RailBottom.Children.IndexOf(s) + 1}"
+        : at is Button p && IsEntry(p) ? (Entries().IndexOf(p) is var k && k == 0 ? "the first entry" : k == Entries().Count - 1 ? "the last entry" : $"entry {k + 1} of {Entries().Count}")
+        : at is TextBox && at is Visual t && TilesArea.IsAncestorOf(t) ? "a group's name box"
+        : at is Visual v && TilesArea.IsAncestorOf(v) ? "the tile area"
+        : at is Visual w && !IsAncestorOf(w) ? "something outside the menu"
+        : at.GetType().Name;
+
+    /// <summary>
+    /// Probes only: whether <paramref name="b"/>'s focus frame shows, in its two colours (two solid, opaque, different
+    /// brushes: a missing resource would leave a line undrawn), how wide (<paramref name="widths"/>), and, for an entry,
+    /// whether it is cut off.
+    /// </summary>
+    string ProbeFrame(Button b, bool widths)
+    {
+        UpdateLayout();
+        if (b.Template?.FindName("f", b) is not Border { IsVisible: true } f) return ", no frame";
+        if (!(f is { BorderBrush: SolidColorBrush { Color.A: 255 } outer, Child: Border { BorderBrush: SolidColorBrush { Color.A: 255 } inner } } &&
+              outer.Color != inner.Color))
+            return ", a frame without its two colours";
+        return (widths ? FormattableString.Invariant($", a frame {f.ActualWidth:0} px wide") : ", framed") +
+               (IsEntry(b) && _panel != RailPanelKind.None && !ProbeWhollyShown(b) ? ", cut off" : "");
+    }
+
+    /// <summary>
+    /// Probes only: whether all of a panel's <paramref name="entry"/> shows, judged from where it lies (not from the layout clip
+    /// the menu itself reads): within the strip, and above the end of the panel's list, 5 pixels over the top of the panel's
+    /// own button (the panel's lower line and its list's margin).
+    /// </summary>
+    bool ProbeWhollyShown(Button entry)
+    {
+        double top = entry.TranslatePoint(default, Rail).Y, end = PanelButton()!.TranslatePoint(default, Rail).Y - 5;
+        return top >= -0.5 && top + entry.ActualHeight <= end + 0.5;
+    }
+
+    /// <summary>Probes only: which strip button or entry shows its focus frame, if any.</summary>
+    string ProbeFrames(IList<Row> rows)
+    {
+        UpdateLayout();
+        var framed = StripButtons().Concat(Entries()).FirstOrDefault(b => b.Template?.FindName("f", b) is FrameworkElement { IsVisible: true });
+        return framed == null ? "no frame" : "a frame on " + ProbeName(framed, rows);
+    }
+
+    /// <summary>Probes only: whether the button holding the keyboard focus shows WPF's own dotted focus rectangle.</summary>
+    string ProbeDotted() => Keyboard.FocusedElement is not Button b ? "" : b.FocusVisualStyle == null ? ", WPF's dotted rectangle off" : ", WPF's dotted rectangle on";
+
+    /// <summary>Probes only: which panel of the strip is open, or whether the strip is.</summary>
+    string ProbeState() => _panel switch
+    {
+        RailPanelKind.Power => "the Power panel open",
+        RailPanelKind.Account => "the account panel open",
+        _ => _railExpanded ? "the strip open" : "nothing open",
+    };
+
+    /// <summary>Probes only: whether anything would have been started or carried out since the check began.</summary>
+    string ProbeOutcome() => (ProbeStarted == null ? "nothing started" : "an app would have started") + ", " +
+                             (ProbeChosen == null ? "nothing chosen" : "an entry would have been carried out");
+
+    /// <summary>Probes only: the first element of type <typeparamref name="T"/> under <paramref name="root"/>, depth first.</summary>
+    static T? ProbeFind<T>(DependencyObject root) where T : DependencyObject
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T t) return t;
+            if (ProbeFind<T>(child) is { } found) return found;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Probes only: the highlighted row. The full list also says when it is scrolled to its very top (its first row, a title
+    /// perhaps, in view), and when its last row is wholly in view, judged by where the rows are drawn: what the user sees.
+    /// </summary>
+    string ProbeHighlighted() => (Apps.SelectedIndex < 0 ? "no row" : $"row {Apps.SelectedIndex + 1}") +
+                                 (Search.Text.Length == 0 && FindScroller(Apps)?.VerticalOffset == 0 ? ", top" : "") +
+                                 (Search.Text.Length == 0 && _rows.Count > 0 && RowsInView().Last == _rows.Count - 1 ? ", bottom" : "");
+
+    /// <summary>Probes only: the list's own figures (in rows), the rows wholly drawn in view, and where the keyboard focus is.</summary>
+    string ProbeView()
+    {
+        var sv = FindScroller(Apps);
+        var (first, last) = RowsInView();
+        var kf = Keyboard.FocusedElement as DependencyObject;
+        var keyboard = kf == null ? "nothing" : kf == Search ? "the search box"
+                     : kf is ListBoxItem { DataContext: Row r } ? $"row {_rows.IndexOf(r) + 1}" : kf.GetType().Name;
+        return FormattableString.Invariant(
+            $"offset {sv?.VerticalOffset}, viewport {sv?.ViewportHeight}, extent {sv?.ExtentHeight}, rows {first + 1}-{last + 1} in view, keyboard focus on {keyboard}");
+    }
+
+    /// <summary>Probes only: the first and last rows whose entries are wholly drawn inside the list's view (-1 if none).</summary>
+    (int First, int Last) RowsInView()
+    {
+        if (FindScroller(Apps) is not { } sv) return (-1, -1);
+        var port = sv.Template?.FindName("PART_ScrollContentPresenter", sv) as FrameworkElement ?? sv;
+        int first = -1, last = -1;
+        for (int i = 0; i < _rows.Count; i++)
+        {
+            if (Apps.ItemContainerGenerator.ContainerFromIndex(i) is not FrameworkElement c || !c.IsVisible || !port.IsAncestorOf(c)) continue;
+            var r = c.TransformToAncestor(port).TransformBounds(new Rect(c.RenderSize));
+            if (r.Top >= -0.5 && r.Bottom <= port.ActualHeight + 0.5) { if (first < 0) first = i; last = i; }
+        }
+        return (first, last);
+    }
+
+    // ----- Start's list and the mouse: a row acts only on a release after a press on it; a press that closes something does nothing else -----
+
+    /// <summary>
+    /// Probes only: one check of the list and the mouse, by name (see SearchProbe.KeyChecks), in the off-screen menu opened with
+    /// the full list and the search box focused. Returns the list's rows, a row number the check's expectation needs (the row in
+    /// part view for "a press on a row in part view", else 0), and what happened step by step, ending with whether a Power or
+    /// account panel entry would have been carried out. Runs only with <see cref="ProbeNoLaunch"/> set: a row that would start is
+    /// only noted, and a context menu that would open is only built and counted, never opened.
+    /// A press or a release is its tunnelling part, PreviewMouseDown or PreviewMouseUp, raised on the element the pointer would be
+    /// on and routed by WPF from the window down to it, so each of Start's press and release handlers on that way runs (the
+    /// window's, the strip's, the list's). The bubbling MouseDown and MouseUp are not raised (WPF raises neither after a handled
+    /// preview), except a MouseUp on the tile area's background, where only the window's handler sees it: otherwise the list
+    /// would highlight the row and take the real mouse capture, a text box would take it too, and a button would click, which
+    /// the probes never let happen. No press or release is raised on a panel's entry. Keys: Enter in full only on the hamburger
+    /// (it only opens or closes the strip) and on Power with no panel open (it only opens the Power panel, whose entries are only
+    /// noted), each with the keyboard focus checked to be on it (ProbeEnterOnAsync); Down in full in the search box (into the
+    /// list, and with the A-Z grid over the list, where it highlights nothing); Enter in the search box only with no panel open
+    /// (ProbeEnterInSearchAsync); Shift+Tab from a row as Windows sends it. The window's press handler reads the
+    /// pointer through <see cref="Over"/>: the real pointer is never over the off-screen menu, so a press is outside the strip
+    /// unless <see cref="ProbeHover"/> stands in for the pointer on it. Rows are named by number.
+    /// </summary>
+    internal async Task<(IReadOnlyList<Row> Rows, int Count, string Result)> ProbeListAsync(string check)
+    {
+        if (!ProbeNoLaunch) return (_rows.ToList(), 0, "not run: ProbeNoLaunch is off");
+        ProbeStarted = null;
+        ProbeChosen = null;
+        var rows = new List<Row>();
+        int count = 0;
+        string result;
+        try
+        {
+            if (!await ProbeOpenFocusedAsync()) result = "not a result: the menu has no keyboard focus";
+            else
+            {
+                rows = _rows.ToList();
+                (result, count) = await ProbeListCheckAsync(check, rows);
+                if (!result.StartsWith("not ", StringComparison.Ordinal))
+                    result += "; " + (ProbeChosen == null ? "nothing chosen" : "an entry would have been carried out");
+            }
+        }
+        finally { ProbeHover = null; ProbeButtonDown = false; ProbePen = false; ProbeMenu = null; ProbeMenuClose = null; ProbeMenuOpen = false; }
+        Hide();
+        await Task.Delay(300);
+        return (rows, count, result);
+    }
+
+    async Task<(string Result, int Count)> ProbeListCheckAsync(string check, List<Row> rows)
+    {
+        int f = rows.FindIndex(r => r.IsApp), g = f < 0 ? -1 : rows.FindIndex(f + 1, r => r.IsApp);
+        if (g < 0) return ("not a result: fewer than two apps in the list", 0);
+        if (ProbeRow(f) is not { } rowF || ProbeRow(g) is not { } rowG) return ("not a result: the first two apps' rows were not made", 0);
+        if (Rail.IsMouseOver) return ("not a result: the pointer is on the strip", 0);
+        string F = $"row {f + 1}", G = $"row {g + 1}";
+        var hamburger = RailTop.Children.OfType<Button>().First();
+        var steps = new List<string>();
+        string Taken(bool taken) => taken ? "taken" : "not taken";
+        const MouseButton right = MouseButton.Right;
+        switch (check)
+        {
+            case "a press begun elsewhere":   // point 11: a release on a row acts only after a press on that same row, for either button
+                foreach (var (b, a) in new[] { (MouseButton.Left, ""), (right, "right ") })
+                {
+                    ProbePress(TilesArea, b);
+                    steps.Add($"a {a}press on the tile area, released on {F}: {ProbeRelease(rowF, rows, b)}");
+                    ProbePress(Rail, b);
+                    steps.Add($"a {a}press on the strip, released on {F}: {ProbeRelease(rowF, rows, b)}");
+                    ProbePress(rowF, b);
+                    steps.Add($"a {a}press on {F}, released on {G}: {ProbeRelease(rowG, rows, b)}");
+                    // A press whose release reaches neither the list nor the window's release handlers (its MouseUp not raised),
+                    // then a press begun elsewhere: the new press clears the old one's row.
+                    ProbePress(rowF, b);
+                    ProbeRelease(TilesArea, rows, b);
+                    ProbePress(TilesArea, b);
+                    steps.Add($"a {a}press on {F}, let go on the tile area (its MouseUp not raised), then a {a}press on the tile area, released on {F}: {ProbeRelease(rowF, rows, b)}");
+                    // A press let go on the tile area, as the window sees it: the release clears the press's row.
+                    ProbePress(rowF, b);
+                    ProbeRelease(TilesArea, rows, b, full: true);
+                    ProbeMark();
+                    steps.Add($"a {a}press on {F}, let go on the tile area; then a {a}release alone on {F}: {ProbeRelease(rowF, rows, b)}");
+                    if (b == right)   // a right press takes no capture, so its release may come outside Start: leaving Start clears its row
+                    {
+                        ProbePress(rowF, b);
+                        Root.RaiseEvent(new MouseEventArgs(Mouse.PrimaryDevice, Environment.TickCount) { RoutedEvent = Mouse.MouseLeaveEvent });
+                        ProbeMark();
+                        steps.Add($"a {a}press on {F}, the pointer leaving Start; then a {a}release alone on {F}: {ProbeRelease(rowF, rows, b)}");
+                    }
+                    // A press on a row, Start closed and opened again: closing Start clears the row.
+                    ProbePress(rowF, b);
+                    if (!await ProbeOpenFocusedAsync() || ProbeRow(f) is not { } again || ProbeRow(g) is not { } againG)
+                        return ("not a result: the menu did not open again", 0);
+                    if (RowAt(again) != rows[f]) return ("not a result: the list was rebuilt meanwhile", 0);   // else the old row could not match anyway
+                    (rowF, rowG) = (again, againG);
+                    ProbeMark();
+                    steps.Add($"a {a}press on {F}, Start closed and opened again; then a {a}release alone on {F}: {ProbeRelease(rowF, rows, b)}");
+                    ProbePress(rowF, b);
+                    steps.Add($"a {a}press and a {a}release on {F}: {ProbeRelease(rowF, rows, b)}");   // the check's own means act
+                }
+                break;
+
+            case "a click beside the open strip":   // point 15: a press beside the open strip, its release, and the rest of a double-click
+                foreach (var (open, name, b, clicks) in new (Action Open, string Name, MouseButton B, int Clicks)[]
+                {
+                    (ToggleRail, "the strip held open", MouseButton.Left, 1),        // as a click on the hamburger holds it open
+                    (ToggleRail, "the strip held open", MouseButton.Left, 2),        // a double-click
+                    (ShowPowerPanel, "the Power panel open", MouseButton.Left, 1),   // as a click on Power opens it
+                    (ToggleRail, "the strip held open", right, 1),
+                })
+                {
+                    if (_railExpanded) SetRail(false);   // left open by the step before (its press not taken, which the step shows): opened afresh
+                    open();
+                    await ProbeIdle();
+                    if (!_railExpanded) return ("not a result: the strip did not open", 0);
+                    var what = $"{name}: a {(b == right ? "right " : "")}press on {F}: {Taken(ProbePress(rowF, b))}, {ProbeState()}; " +
+                               $"its release: {ProbeRelease(rowF, rows, b)}";
+                    if (clicks == 2)
+                    {
+                        if (ProbePressClicks(rowF, 2) is not { } second) return ("not a result: WPF's MouseButtonEventArgs.ClickCount could not be set", 0);
+                        what += $"; the second press of a double-click: {Taken(second)}; its release: {ProbeRelease(rowF, rows)}";
+                        what += $"; a new press: {Taken(ProbePress(rowF))}; its release: {ProbeRelease(rowF, rows)}";   // a single click acts again
+                    }
+                    steps.Add(what);
+                }
+                // A double-click on the hamburger: its first click closes the strip, its second lands on the row the strip had
+                // covered. The click is the hamburger's own (Enter in full on it: WPF's button raises its Click), after a press that
+                // closed nothing, so nothing before it counts.
+                if (_railExpanded) SetRail(false);
+                ProbePress(TilesArea);
+                ProbeRelease(TilesArea, rows);
+                ToggleRail();
+                hamburger.Focus();
+                if (!await ProbeEnterOnAsync(hamburger)) return ("not a result: Enter not sent to the hamburger", 0);
+                var closed = ProbeState();
+                if (ProbePressClicks(rowF, 2) is not { } onRow) return ("not a result: WPF's MouseButtonEventArgs.ClickCount could not be set", 0);
+                steps.Add($"the strip closed by the hamburger's own click: {closed}; the second press of a double-click on {F}: {Taken(onRow)}; its release: {ProbeRelease(rowF, rows)}");
+                // The strip opened by the pointer resting on it, the pointer then leaving it for the row: as a finger or a pen
+                // leaves it (the tap that follows only closes it), and as the mouse leaves it (it closes, the list in view).
+                SetRail(true);
+                ProbePen = true;
+                Rail.RaiseEvent(new MouseEventArgs(Mouse.PrimaryDevice, Environment.TickCount) { RoutedEvent = Mouse.MouseLeaveEvent });
+                ProbePen = false;
+                steps.Add($"the strip opened by the pointer, a finger leaving it: {ProbeState()}; a press on {F}: {Taken(ProbePress(rowF))}, {ProbeState()}; " +
+                          $"its release: {ProbeRelease(rowF, rows)}");
+                SetRail(true);
+                Rail.RaiseEvent(new MouseEventArgs(Mouse.PrimaryDevice, Environment.TickCount) { RoutedEvent = Mouse.MouseLeaveEvent });
+                steps.Add($"the strip opened by the pointer, the mouse leaving it: {ProbeState()}");
+                // A press in a text box beside the open strip closes the strip and is left to the box (its focus and caret), raised
+                // on the part of the box a real press hits, as WPF's hit test finds it inside the box.
+                if (ProbeFind<TextBox>(TilesArea) is not { } nameBox) return ("not a result: no group name box", 0);
+                foreach (var (box, name) in new (TextBox, string)[] { (Search, "the search box"), (nameBox, "a group's name box") })
+                {
+                    if (box.InputHitTest(new Point(box.ActualWidth - 8, box.ActualHeight / 2)) is not UIElement inner || inner == box)
+                        return ($"not a result: no part of {name} under a press", 0);
+                    ToggleRail();
+                    steps.Add($"the strip held open: a press on {name}: {Taken(ProbePress(inner))}, {ProbeState()}; its release: {ProbeRelease(inner, rows)}");
+                }
+                // A name being typed keeps the keyboard focus when a press elsewhere is taken (the rest of the name must not go to
+                // the search box, where Enter would start its best match).
+                nameBox.Focus();
+                ToggleRail();
+                steps.Add($"a group's name box focused, the strip held open: a press on the tile area: {Taken(ProbePress(TilesArea))}, {ProbeState()}, " +
+                          $"the focus on {ProbeAt(rows)}; its release: {ProbeRelease(TilesArea, rows)}");
+                // A press taken leaves the keys as a fresh opening of Start does: the keyboard focus in the search box and, with
+                // nothing typed, no row highlighted, so Enter starts nothing. From a row (beside the open strip, and as a menu closes:
+                // a menu gives the focus back to its row as it closes), from the search box with a row highlighted, from a strip button.
+                if (!await ProbeOpenFocusedAsync() || !await ProbeDownAsync()) return ("not a result: Down did not reach the list", 0);
+                rowF = ProbeRow(f)!;
+                ToggleRail();
+                steps.Add($"a row focused, the strip held open: a press on the tile area: {Taken(ProbePress(TilesArea))}, {ProbeState()}, the focus on {ProbeAt(rows)}, " +
+                          $"{ProbeHighlight()}; its release: {ProbeRelease(TilesArea, rows)}; Enter: {await ProbeEnterInSearchAsync()}");
+                FocusRow(rows[f]);
+                int t0 = Environment.TickCount;
+                new ContextMenu().RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, t0, MouseButton.Left) { RoutedEvent = Mouse.PreviewMouseDownOutsideCapturedElementEvent });
+                steps.Add($"a row focused, a menu closed by a press on the tile area: {Taken(ProbePress(TilesArea, time: t0))}, the focus on {ProbeAt(rows)}, " +
+                          $"{ProbeHighlight()}; its release: {ProbeRelease(TilesArea, rows)}; Enter: {await ProbeEnterInSearchAsync()}");
+                FocusRow(rows[f]);
+                Search.Focus();   // as a click in the search box puts the focus there, the row still highlighted
+                ToggleRail();
+                steps.Add($"a row highlighted, the search box focused, the strip held open: a press on the tile area: {Taken(ProbePress(TilesArea))}, " +
+                          $"{ProbeHighlight()}; its release: {ProbeRelease(TilesArea, rows)}; Enter: {await ProbeEnterInSearchAsync()}");
+                FocusRow(rows[f]);
+                await ProbeNavigateAsync(Key.Tab, back: true);   // to Power, framed
+                var framed = ProbeAt(rows);
+                ToggleRail();
+                steps.Add($"{framed}, the strip held open: a press on the tile area: {Taken(ProbePress(TilesArea))}, the focus on {ProbeAt(rows)}; " +
+                          $"its release: {ProbeRelease(TilesArea, rows)}");
+                // With the A-Z grid over the list (opened by a click on a letter, which stays highlighted), a press taken: Down
+                // highlights nothing in the hidden list and Enter starts nothing; nor does Enter with a row highlighted under it.
+                if (rows.FindIndex(r => r.IsInteractive && r.IsHeader) is var letter && letter < 0) return ("not a result: no letter in the list", 0);
+                Search.Focus();
+                Apps.SelectedItem = rows[letter];
+                ShowJumpGrid();
+                ToggleRail();
+                var gridPress = Taken(ProbePress(TilesArea));
+                ProbeRelease(TilesArea, rows);
+                ProbeSendKeyTo(Search, Key.Down);
+                await ProbeIdle();
+                steps.Add($"the A-Z grid open, the strip held open: a press on the tile area: {gridPress}, {ProbeState()}; Down: {ProbeHighlight()}; " +
+                          $"Enter: {await ProbeEnterInSearchAsync()}");
+                Apps.SelectedItem = rows[f];
+                steps.Add($"{ProbeHighlight()} under the grid: Enter: {await ProbeEnterInSearchAsync()}");
+                HideJumpGrid();
+                Apps.SelectedItem = null;
+                // A right press on the open strip itself, let go on the blurred list beside it.
+                ToggleRail();
+                ProbeHover = hamburger;
+                var onStrip = ProbePress(hamburger, right);
+                ProbeHover = null;
+                steps.Add($"the strip held open: a right press on the hamburger: {Taken(onStrip)}, {ProbeState()}; let go on {F}: {ProbeRelease(rowF, rows, right)}");
+                // A press on a row, then the strip opened over the list from the keyboard (Enter on Power opens its panel).
+                foreach (var (b, a) in new[] { (MouseButton.Left, ""), (right, "right ") })
+                {
+                    SetRail(false);
+                    ProbePress(rowF, b);
+                    ShowPowerPanel();
+                    await ProbeIdle();
+                    steps.Add($"a {a}press on {F}, then the Power panel opened from the keyboard: {ProbeState()}; its release: {ProbeRelease(rowF, rows, b)}");
+                }
+                // Nothing open, a click and a right-click on the row act: the check's own means can start a row and open a menu.
+                SetRail(false);
+                steps.Add($"nothing open: a press on {F}: {Taken(ProbePress(rowF))}; its release: {ProbeRelease(rowF, rows)}");
+                steps.Add($"a right press on {F}: {Taken(ProbePress(rowF, right))}; its release: {ProbeRelease(rowF, rows, right)}");
+                break;
+
+            case "a press on the open strip":   // the window's press handler leaves a press on the open strip to the strip
+                ToggleRail();
+                ProbeHover = hamburger;
+                steps.Add($"the strip held open, the pointer on the hamburger: a press: {Taken(ProbePress(hamburger))}, {ProbeState()}; " +
+                          $"its release: {ProbeRelease(hamburger, rows)}");
+                SetRail(false);
+                ShowPowerPanel();
+                ProbeHover = _powerButton;
+                steps.Add($"the Power panel open, the pointer on Power: a press: {Taken(ProbePress(_powerButton!))}, {ProbeState()}; " +
+                          $"its release: {ProbeRelease(_powerButton!, rows)}");
+                ProbeHover = RailPanel;   // the panel itself, between and around its entries (no entry is pressed)
+                steps.Add($"the pointer on the Power panel: a press: {Taken(ProbePress(RailPanel))}, {ProbeState()}; its release: {ProbeRelease(RailPanel, rows)}");
+                ProbeHover = null;
+                // The Power panel opened from the keyboard, then a menu closed by a press on the panel: the press is taken, and the
+                // panel, still open, keeps the keyboard focus.
+                SetRail(false);
+                ProbePress(TilesArea);   // a press that closes nothing: it ends the strip's mark of the presses above, as a real press's MouseDown does
+                ProbeRelease(TilesArea, rows);
+                _powerButton!.Focus();
+                if (!await ProbeEnterOnAsync(_powerButton!)) return ("not a result: Enter not sent to Power", 0);
+                int tp = Environment.TickCount;
+                new ContextMenu().RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, tp, MouseButton.Left) { RoutedEvent = Mouse.PreviewMouseDownOutsideCapturedElementEvent });
+                ProbeHover = RailPanel;
+                steps.Add($"the Power panel opened from the keyboard, a menu closed by a press on the panel: {Taken(ProbePress(RailPanel, time: tp))}, {ProbeState()}, " +
+                          $"the focus on {ProbeAt(rows, false)}; its release: {ProbeRelease(RailPanel, rows)}");
+                ProbeHover = null;
+                break;
+
+            case "a click that closes a menu":   // a press that closes a context menu does nothing else
+            {
+                steps.Add($"a right press on {F}: {Taken(ProbePress(rowF, right))}; its release: {ProbeRelease(rowF, rows, right)}");
+                if (ProbeMenu is not { } menu || ProbeMenuClose is not { } close) return ("not a result: no menu was built", 0);
+                // WPF tells a menu of a press outside it, then passes that press on to what lies under it: Start's own menu, and
+                // one Start did not build (as WPF's own menus of the text boxes and the scroll bars), the same press and a later one.
+                // Each at a moment well after anything before (and so below), so that no press continues the double-click of one above.
+                int dc = (int)Win.GetDoubleClickTime(), fresh = Environment.TickCount + 10 * dc;
+                foreach (var (m, name) in new (ContextMenu, string)[] { (menu, "the row's menu"), (new ContextMenu(), "a menu Start did not build") })
+                {
+                    m.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, fresh, MouseButton.Left) { RoutedEvent = Mouse.PreviewMouseDownOutsideCapturedElementEvent });
+                    steps.Add($"{name} told of a press outside it, that press on {F}: {Taken(ProbePress(rowF, time: fresh))}; its release: {ProbeRelease(rowF, rows)}");
+                    fresh += 10 * dc;
+                }
+                menu.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, fresh, MouseButton.Left) { RoutedEvent = Mouse.PreviewMouseDownOutsideCapturedElementEvent });
+                steps.Add($"the menu told of a press outside it, a later press on {F}: {Taken(ProbePress(rowF, time: fresh + 1))}; its release: {ProbeRelease(rowF, rows)}");
+                // A double-click closing the menu: WPF counts its second click as a first one (it measured the first where the
+                // menu's own window was), so the time decides: a press within Windows' double-click time of the menu's press is
+                // taken; a third press, which WPF would count as a second of a new pair, is measured no more by the time; a press
+                // after the double-click time acts; and a pen's within its own, longer double-tap time is taken.
+                int tm = fresh + 5 * dc;
+                menu.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, tm, MouseButton.Left) { RoutedEvent = Mouse.PreviewMouseDownOutsideCapturedElementEvent });
+                var first = Taken(ProbePress(rowF, time: tm));
+                ProbeRelease(rowF, rows);
+                steps.Add($"a double-click closing the menu, on {F}: the first press {first}; the second, counted by WPF as a first: " +
+                          $"{Taken(ProbePress(rowF, time: tm + dc / 2))}; its release: {ProbeRelease(rowF, rows)}");
+                steps.Add($"a third press soon after, counted by WPF as a first: {Taken(ProbePress(rowF, time: tm + dc / 2 + 10))}; its release: {ProbeRelease(rowF, rows)}");
+                int late = dc + (801 - dc) / 2;   // after the double-click time, within a pen's 800 ms (for any double-click time under 800)
+                foreach (var (pen, later, name) in new[] { (false, dc + 1, "a press after the double-click time"), (true, late, "a pen's press after it, within a pen's 800 ms"),
+                                                          (false, late, "a mouse press as late") })
+                {
+                    if (pen && dc >= 800) return ("not a result: Windows' double-click time is 800 ms or more, as long as a pen's", 0);
+                    tm += 10 * dc;
+                    menu.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, tm, MouseButton.Left) { RoutedEvent = Mouse.PreviewMouseDownOutsideCapturedElementEvent });
+                    ProbePress(rowF, time: tm);
+                    ProbeRelease(rowF, rows);
+                    ProbePen = pen;
+                    var then = Taken(ProbePress(rowF, time: tm + later));
+                    ProbePen = false;
+                    steps.Add($"a menu closed by a press on {F}, then {name}: {then}; its release: {ProbeRelease(rowF, rows)}");
+                }
+                // The outside-click guard closing the menu before WPF has seen the press (its own close, as OpenPopup builds it):
+                // a press made then, and one made after; and the guard's close coming once the menu has closed already.
+                foreach (var (isOpen, later, name) in new[] { (true, 0, "made as it closed"), (true, 1, "made after"), (false, 0, "made as the guard ran, the menu closed already") })
+                {
+                    (ProbeMenu, ProbeMenuClose) = (null, null);   // so that a menu not built is seen
+                    ProbePress(rowF, right);
+                    ProbeRelease(rowF, rows, right);
+                    if (ProbeMenuClose is not { } closeNow) return ("not a result: no menu was built", 0);
+                    ProbeMenuOpen = isOpen;
+                    int before = Environment.TickCount;
+                    closeNow();
+                    ProbeMenuOpen = false;
+                    int at = _menuClosedAt ?? before;   // the moment the guard noted; none noted for a menu closed already
+                    steps.Add($"the guard closing the menu, a press on {F} {name}: {Taken(ProbePress(rowF, time: at + later))}; its release: {ProbeRelease(rowF, rows)}");
+                }
+                break;
+            }
+
+            case "a press on a row in part view":   // the list does not scroll under a held button
+            {
+                if (FindScroller(Apps) is not { } sv) return ("not a result: the list has no scroller", 0);
+                // The first place in the list where the row just below those wholly in view is an app, partly in view.
+                int n = -1, at = 0;
+                for (int top = 0; top < rows.Count && n < 0; top++)
+                {
+                    sv.ScrollToVerticalOffset(top);
+                    Apps.UpdateLayout();
+                    int below = RowsInView().Last + 1;
+                    if (below > 1 && below < rows.Count && rows[below].IsApp && ProbeRow(below) is { IsVisible: true } c &&
+                        FindPort(sv) is { } port && c.TranslatePoint(default, port).Y < port.ActualHeight - 0.5)
+                        (n, at) = (below, top);
+                }
+                if (n < 0 || ProbeRow(n) is not { } part) return ("not a result: no app row partly in view at the list's foot", 0);
+                double before = sv.VerticalOffset;
+                ProbePress(part);
+                ProbeHover = part;
+                ProbeButtonDown = true;
+                part.Focus();   // as WPF's row does when pressed: it takes the keyboard focus and asks to be brought into view
+                await ProbeIdle();
+                if (!part.IsKeyboardFocused) return ("not a result: the row did not take the keyboard focus", 0);
+                steps.Add($"a press on row {n + 1}, partly in view, the row taking the focus: {ProbeMoved(before, sv.VerticalOffset)}; its release: {ProbeRelease(part, rows)}");
+                // The same focus with no button held, then with the button held but the pointer on another row, then the pointer
+                // on the row but no button held: each time the list moves, as the keys move it.
+                foreach (var (down, hover, name) in new[] { (false, "none", "no button held"), (true, "another row", "the button held, the pointer on another row"),
+                                                             (false, "the row", "no button held, the pointer on it") })
+                {
+                    Search.Focus();
+                    sv.ScrollToVerticalOffset(at);
+                    Apps.UpdateLayout();
+                    if (ProbeRow(n) is not { } again || ProbeRow(n - 1) is not { } other) return ("not a result: the rows were not made again", 0);
+                    ProbeButtonDown = down;
+                    ProbeHover = hover switch { "another row" => other, "the row" => again, _ => null };
+                    before = sv.VerticalOffset;
+                    again.Focus();
+                    await ProbeIdle();
+                    steps.Add($"the row taking the focus, {name}: {ProbeMoved(before, sv.VerticalOffset)}");
+                }
+                ProbeButtonDown = false;
+                ProbeHover = null;
+                return (string.Join("; ", steps), n + 1);
+            }
+
+            default:
+                return ($"not run: no check named \"{check}\"", 0);
+        }
+        return (string.Join("; ", steps), 0);
+    }
+
+    /// <summary>Probes only: the list's highlighted row, in words.</summary>
+    string ProbeHighlight() => Apps.SelectedIndex < 0 ? "no row highlighted" : $"row {Apps.SelectedIndex + 1} highlighted";
+
+    /// <summary>Probes only: row <paramref name="i"/>'s own entry in the list, if WPF has made it.</summary>
+    ListBoxItem? ProbeRow(int i) => Apps.ItemContainerGenerator.ContainerFromIndex(i) as ListBoxItem;
+
+    /// <summary>Probes only: the part of <paramref name="sv"/> that shows the rows.</summary>
+    static FrameworkElement? FindPort(ScrollViewer sv) => sv.Template?.FindName("PART_ScrollContentPresenter", sv) as FrameworkElement ?? sv;
+
+    /// <summary>Probes only: how the list's place changed, in words.</summary>
+    static string ProbeMoved(double before, double after) => after > before ? "the list moved down" : after < before ? "the list moved up" : "the list stayed";
+
+    int _probeMenusMark;
+
+    /// <summary>Probes only: from here on, a step's release reports what started and which menu would have opened since.</summary>
+    void ProbeMark()
+    {
+        ProbeStarted = null;
+        _probeMenusMark = ProbeMenus;
+    }
+
+    /// <summary>
+    /// Probes only: the tunnelling part of a press of <paramref name="b"/> on <paramref name="target"/> (PreviewMouseDown, from the
+    /// window down to it), made at <paramref name="time"/> (default: now); true if it was taken on the way. Marks the step first.
+    /// </summary>
+    bool ProbePress(UIElement target, MouseButton b = MouseButton.Left, int? time = null)
+    {
+        ProbeMark();
+        var down = new MouseButtonEventArgs(Mouse.PrimaryDevice, time ?? Environment.TickCount, b) { RoutedEvent = Mouse.PreviewMouseDownEvent };
+        target.RaiseEvent(down);
+        return down.Handled;
+    }
+
+    /// <summary>
+    /// Probes only: the second (third...) press of a left multi-click on <paramref name="target"/>, as WPF counts it (its
+    /// ClickCount, set through WPF's own internal setter); true if taken, null if the count could not be set.
+    /// </summary>
+    bool? ProbePressClicks(UIElement target, int clicks)
+    {
+        ProbeMark();
+        var down = new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left) { RoutedEvent = Mouse.PreviewMouseDownEvent };
+        if (typeof(MouseButtonEventArgs).GetProperty(nameof(MouseButtonEventArgs.ClickCount))?.GetSetMethod(nonPublic: true) is not { } set) return null;
+        set.Invoke(down, new object[] { clicks });
+        if (down.ClickCount != clicks) return null;
+        target.RaiseEvent(down);
+        return down.Handled;
+    }
+
+    /// <summary>
+    /// Probes only: the tunnelling part of a release of <paramref name="b"/> on <paramref name="target"/> (PreviewMouseUp, from the
+    /// window down to it); with <paramref name="full"/>, also its bubbling MouseUp unless the first was taken (used on the tile
+    /// area's background only). Then what came of the step since its press: whether the release was taken on the way, what
+    /// would have started (by row), and for the right button whether a context menu would have opened.
+    /// </summary>
+    string ProbeRelease(UIElement target, IList<Row> rows, MouseButton b = MouseButton.Left, bool full = false)
+    {
+        var up = new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, b) { RoutedEvent = Mouse.PreviewMouseUpEvent };
+        target.RaiseEvent(up);
+        if (full && !up.Handled && target == TilesArea)
+            target.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, b) { RoutedEvent = Mouse.MouseUpEvent });
+        // The row released on, if that is the one that started (an app can have two rows: Most used or Recently added, and A-Z).
+        int k = ProbeStarted is not { } a ? -1 : RowAt(target) is { } on && on.App == a ? rows.IndexOf(on) : rows.ToList().FindIndex(r => r.App == a);
+        return (up.Handled ? "taken, " : "") +
+               (ProbeStarted == null ? "nothing started" : k >= 0 ? $"would start row {k + 1}" : "would start an entry not in the list") +
+               (b != MouseButton.Right ? "" : ProbeMenus > _probeMenusMark ? ", a menu would have opened" : ", no menu");
     }
 
     /// <summary>Memory probe only: a search typed into the off-screen menu, then cleared.</summary>
@@ -671,6 +2204,13 @@ public partial class StartMenu : Window
 
     void OpenPopup(ContextMenu m)
     {
+        // A press under way on the list ends here: the menu takes the mouse, and the press's release, passed on later as the
+        // menu closes, must not start the row.
+        _pressRow = null; _rightPressRow = null; _listApp = null;
+        Action close = () => CloseMenuForPress(m);   // for the outside-click guard, below
+#if DEV_BUILD
+        if (ProbeNoLaunch) { ProbeMenus++; ProbeMenu = m; ProbeMenuClose = close; return; }   // probes: counted, never opened (it would open at the real pointer, on the user's screen)
+#endif
         _popupOpen = true;
         var hwnd = new System.Windows.Interop.WindowInteropHelper(this).Handle;
         // Belong to this window. (A menu with no placement target gets a window of its own, which the outside-click
@@ -680,9 +2220,31 @@ public partial class StartMenu : Window
             m.PlacementTarget = Root;
             m.Placement = System.Windows.Controls.Primitives.PlacementMode.MousePoint;
         }
-        PopupGuard.Watch(m, PopupGuard.MenuOf(hwnd, m), () => m.IsOpen = false);
+        PopupGuard.Watch(m, PopupGuard.MenuOf(hwnd, m), close);
         m.Closed += (_, _) => { PopupGuard.Unwatch(m); _popupOpen = false; if (IsVisible) Activate(); };
         m.IsOpen = true;
+    }
+
+    /// <summary>
+    /// Closes <paramref name="m"/> for a press outside it (PopupGuard), noting when, if it is still open. Should this run before
+    /// WPF has seen the press (WPF then never tells the menu of it), the press, made before this moment, still does nothing
+    /// else when it reaches the window (OnRootPreviewDown). A menu closed already (WPF saw the press first, or Esc, or an
+    /// entry closed it) is left alone: the next press, perhaps already made, is the user's own.
+    /// </summary>
+    void CloseMenuForPress(ContextMenu m)
+    {
+        if (!MenuOpen(m)) return;
+        _menuClosedAt = Environment.TickCount;
+        m.IsOpen = false;
+    }
+
+    /// <summary>Whether <paramref name="m"/> is open.</summary>
+    bool MenuOpen(ContextMenu m)
+    {
+#if DEV_BUILD
+        if (ProbeMenuOpen && m == ProbeMenu) return true;   // probes: the stand-in (their menus are never opened)
+#endif
+        return m.IsOpen;
     }
 
     MenuItem MenuItemFor(string text, Action a, string? glyph = null, ImageSource? picture = null)
@@ -700,6 +2262,21 @@ public partial class StartMenu : Window
         return mi;
     }
 
+    /// <summary>
+    /// A character typed while a strip button or a panel's entry has the keyboard focus goes into the search box, which takes
+    /// the focus: the rest of the typing goes there too, its spaces included. As with any typing there, an open panel closes,
+    /// and the next character closes the strip (OnSearchChanged). (The letters vanished, and the next space pressed the
+    /// button: on an entry, it carried it out.)
+    /// </summary>
+    void OnTextInput(object s, TextCompositionEventArgs e)
+    {
+        if (!IsRailButton(e.OriginalSource) || string.IsNullOrWhiteSpace(e.Text) || e.Text.Any(char.IsControl)) return;
+        Search.Focus();                 // first: an entry with the focus is about to go
+        Search.SelectedText = e.Text;   // at the caret, over any selection, as typing does
+        Search.Select(Search.SelectionStart + Search.SelectionLength, 0);
+        e.Handled = true;
+    }
+
     void OnKey(object s, KeyEventArgs e)
     {
         if (e.OriginalSource is TextBox tb && tb != Search && e.Key == Key.Enter)   // finish renaming a group
@@ -712,16 +2289,124 @@ public partial class StartMenu : Window
             case Key.Escape when _railExpanded: SetRail(false); e.Handled = true; break;
             case Key.Escape when JumpGrid.Visibility == Visibility.Visible: HideJumpGrid(); e.Handled = true; break;
             case Key.Escape: Hide(); e.Handled = true; break;
-            case Key.Enter: LaunchSelected(); e.Handled = true; break;
-            case Key.Down when Search.IsFocused:
-                Apps.Focus();
-                if (Apps.SelectedIndex < 0) Apps.SelectedItem = _rows.FirstOrDefault(r => r.IsApp);
+            // An entry that Space has pressed (WPF's button presses on Space's KeyDown and acts on its KeyUp) is let go when a
+            // key Start takes comes before Space's release: the focus goes to the panel's own button, which lets go of the
+            // entry, so the release acts on nothing. (WPF's button lets go on any other key, but the keys Start takes here
+            // never reach it: an arrow pressed to change one's mind no longer cancelled, and the release carried the entry out.)
+            case Key.Up or Key.Down or Key.Left or Key.Right or Key.Tab or Key.Enter when IsEntry(e.OriginalSource) && SpaceDown():
+                PanelButton()!.Focus(); e.Handled = true; break;
+            // An open panel keeps the keyboard. From its own button or an entry, Up and Down go round the entries and the button
+            // below them (MoveInPanel); Left, Right and Tab (Shift+Tab and Ctrl+Tab too) are taken. So the focus never leaves
+            // for the list or the search box under the open strip, nor rests on another strip button under the panel; Esc, or
+            // Enter or Space on the panel's own button, closes the panel. (Tab from the last entry went on into the list, and
+            // Up from Power to the highlighted row under the strip.)
+            case Key.Up or Key.Down when InPanel(e.OriginalSource): MoveInPanel(e.OriginalSource, e.Key == Key.Down ? 1 : -1); e.Handled = true; break;
+            case Key.Left or Key.Right or Key.Tab when InPanel(e.OriginalSource): e.Handled = true; break;
+            // A held Space or Enter presses a strip button or entry once: its repeats are taken. (WPF's button has no repeat
+            // check, so a held Enter opened and closed Power's panel over and over.)
+            case Key.Space or Key.Enter when e.IsRepeat && IsRailButton(e.OriginalSource): e.Handled = true; break;
+            // Space on an entry while the pointer rests on another entry or strip button, which shows the hover tint as a choice
+            // would: taken, so Space never carries out an entry other than the one that looks chosen. (A click acts on the
+            // entry under the pointer, as before.)
+            case Key.Space when IsEntry(e.OriginalSource) && HoverElsewhere((Button)e.OriginalSource): e.Handled = true; break;
+            // While a panel of the strip is open, Enter starts nothing and carries out no entry: it is taken here, except on the
+            // panel's own button, which closes the panel again. The entries (lock, sleep, shut down, restart, sign out...) are
+            // chosen with a click, or with Space on the entry the keyboard framed. (Defence in depth: a press no longer leaves
+            // the focus on an entry, entries are not Tab stops, and the keys in an open panel stay in it.)
+            case Key.Enter when _panel != RailPanelKind.None && e.OriginalSource != PanelButton(): e.Handled = true; break;
+            // While the strip is open (the hamburger, a panel, or the pointer resting on it), the search box and the list lie
+            // under it, blurred: Enter there acts on nothing. Typing closes it one layer at a time, as Esc does: an open panel
+            // first, then the strip (OnSearchChanged); Enter then acts on what is in view. On a button of the strip Enter is
+            // still the button's own key.
+            case Key.Enter when _railExpanded && FromSearchOrList(e.OriginalSource): e.Handled = true; break;
+            // Likewise while the A-Z grid covers the list: Enter in the search box acts on nothing, as nothing of the list shows.
+            case Key.Enter when !Apps.IsVisible && FromSearchOrList(e.OriginalSource): e.Handled = true; break;
+            // Otherwise Enter acts on what is highlighted (starts the app, or opens or closes the folder; with nothing
+            // highlighted, starts the best match) only from the search box or the list. On a button of the strip it is the
+            // button's own key, as in Windows 10: Power opens its panel, the hamburger the strip, a folder or Settings opens.
+            // (Enter was taken from every control but the name boxes: on Power it started the highlighted app, or the best
+            // match, instead of opening the Power panel.)
+            case Key.Enter when FromSearchOrList(e.OriginalSource): LaunchSelected(); e.Handled = true; break;
+            // Search results: each arrow moves the highlight one row, round from the last row to the first and back as in the
+            // taskbar's search box, and typing goes on in the box. (Focus used to move to the list here; with the best match
+            // already highlighted, the highlight then moved only from the third press.)
+            case Key.Down when Search.IsFocused && Search.Text.Trim().Length > 0: MoveSearchSelection(1); e.Handled = true; break;
+            case Key.Up when Search.IsFocused && Search.Text.Trim().Length > 0: MoveSearchSelection(-1); e.Handled = true; break;
+            // The full list: into the list, with the chosen row's own entry focused, so the list's arrow keys go on from it. Not
+            // while the A-Z grid covers it: the row cannot take the focus then, and it was highlighted unseen, for Enter to start.
+            case Key.Down when Search.IsFocused && Apps.IsVisible: FocusRow(Apps.SelectedItem as Row ?? _rows.FirstOrDefault(r => r.IsApp)); e.Handled = true; break;
+            // The list itself, once it has the focus: round from the last row that takes the highlight to the first and back,
+            // as in search results. Between those two rows the list's own arrow keys move one row, as before.
+            case Key.Down or Key.Up when RoundFrom(e.OriginalSource, e.Key == Key.Down ? 1 : -1) is { } round:
+                FocusRow(round);
+                if (e.Key == Key.Down) FindScroller(Apps)?.ScrollToTop();   // the whole top in view, its title too, as Home shows it
                 e.Handled = true; break;
+            // End in the list: the last row that takes the highlight, wholly in view, as the wrap up shows it. (The list's own End
+            // took its row from where the list said its bottom was. Once the list had been scrolled to its bottom and back, End
+            // from the top stopped one row short, the last row cut off and the one above it highlighted, until a second End;
+            // most likely because letter titles are lower than the other rows and the list estimates the rows it has not drawn.)
+            case Key.End when e.OriginalSource is DependencyObject d && RowAt(d) != null:
+                FocusRow(_rows.LastOrDefault(r => r.IsInteractive)); e.Handled = true; break;
         }
+    }
+
+    /// <summary>Whether a key comes from the search box or from the app list (the list itself or one of its rows).</summary>
+    bool FromSearchOrList(object src) => src == Search || src == Apps || (src is DependencyObject d && RowAt(d) != null);
+
+    /// <summary>The button the open panel of the strip belongs to (Power or the account button); null with no panel open.</summary>
+    Button? PanelButton() => _panel switch { RailPanelKind.Power => _powerButton, RailPanelKind.Account => _userButton, _ => null };
+
+    /// <summary>
+    /// The list itself, from the row <paramref name="from"/> is on: Down on the last row that takes the highlight (an app,
+    /// folder or letter) goes round to the first such row, and Up on the first goes round to the last. Returns that row, or
+    /// null where the list's own arrow keys move instead: on any other row, or with the focus outside the list.
+    /// </summary>
+    Row? RoundFrom(object from, int by)
+    {
+        if (from is not DependencyObject d || RowAt(d) is not { } row) return null;
+        Row? first = _rows.FirstOrDefault(r => r.IsInteractive), last = _rows.LastOrDefault(r => r.IsInteractive);
+        return by > 0 ? (row == last ? first : null) : (row == first ? last : null);
+    }
+
+    /// <summary>Search results: moves the highlight <paramref name="by"/> rows, by the rule both search boxes share.</summary>
+    void MoveSearchSelection(int by)
+    {
+        if (_rows.Count == 0) return;
+        Apps.SelectedIndex = NextRow(Apps.SelectedIndex, by, _rows.Count);
+        Apps.ScrollIntoView(Apps.SelectedItem);
+    }
+
+    /// <summary>
+    /// The arrows in search results, in Start and in the taskbar's box: the row <paramref name="by"/> rows on from
+    /// <paramref name="at"/> among <paramref name="n"/>, round from the last row to the first and back. With no row
+    /// highlighted (-1), Down starts at the first row and Up at the last; with no rows, -1.
+    /// </summary>
+    internal static int NextRow(int at, int by, int n) =>
+        n <= 0 ? -1 : at < 0 ? (by > 0 ? 0 : n - 1) : ((at + by) % n + n) % n;
+
+    /// <summary>
+    /// Selects <paramref name="row"/> and focuses its own entry. (With only the list itself focused, the list's own arrow
+    /// keys start from no row, so the next press lands on the first row rather than the one after this.)
+    /// </summary>
+    void FocusRow(Row? row)
+    {
+        Apps.SelectedItem = row;
+        if (row == null) { Apps.Focus(); return; }
+        Apps.ScrollIntoView(row);
+        Apps.UpdateLayout();
+        if (Apps.ItemContainerGenerator.ContainerFromItem(row) is ListBoxItem item) item.Focus(); else Apps.Focus();
     }
 
     void OnSearchChanged(object s, TextChangedEventArgs e)
     {
+        // Typed, deleted or pasted: the strip closes one layer at a time, as Esc closes it, and the pointer resting on the
+        // strip does not open it meanwhile. An open panel closes first and the strip stays open, so Enter still acts on
+        // nothing (OnKey): a letter typed into a menu of power and session choices may have been meant for the menu, and
+        // must not turn the next Enter into a start. The next change closes the strip, and the text and its results are in
+        // view. (Closing both at once let a letter, then Enter, start the letter's best match.)
+        _railHover?.Stop();
+        if (_panel != RailPanelKind.None) CloseRailPanel();
+        else if (_railExpanded) SetRail(false);
         var q = Search.Text.Trim();
         Hint.Visibility = q.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         ShowList(q);
@@ -735,9 +2420,17 @@ public partial class StartMenu : Window
 
     void LaunchApp(AppEntry a)
     {
-        _state.Usage[a.Path] = _state.Usage.GetValueOrDefault(a.Path) + 1;
-        AppList.NoteLaunched(_state.FirstSeen, a.Path, DateTime.Now);   // started: it leaves "Recently added"
-        _state.Save();
+#if DEV_BUILD
+        if (ProbeNoLaunch) { ProbeStarted = a; return; }   // probes: noted, never started, and Start stays open
+#endif
+        // A Control Panel entry is a search result only: no usage count and no "Recently added" record (state.json keeps
+        // only what Launcher.IsLaunchable accepts, so the next start would throw them away again).
+        if (!a.IsControlPanel)
+        {
+            _state.Usage[a.Path] = _state.Usage.GetValueOrDefault(a.Path) + 1;
+            AppList.NoteLaunched(_state.FirstSeen, a.Path, DateTime.Now);   // started: it leaves "Recently added"
+            _state.Save();
+        }
         Hide();
         a.Launch();
     }
@@ -757,11 +2450,32 @@ public partial class StartMenu : Window
     Row? RowAt(object src) =>
         ItemsControl.ContainerFromElement(Apps, (DependencyObject)src) is ListBoxItem it ? it.DataContext as Row : null;
 
+    /// <summary>
+    /// A row under a held mouse button does not scroll into view. WPF's row takes the keyboard focus when pressed and then asks
+    /// to be brought into view, so a press on the list's last row, partly shown, moved the list up a row: the release landed on
+    /// the next row, which then started, and since the same-row rule (OnAppClick) nothing started. The keys still scroll.
+    /// </summary>
+    void OnRowBringIntoView(object s, RequestBringIntoViewEventArgs e)
+    {
+        if (s is ListBoxItem row && ButtonDown() && Over(row)) e.Handled = true;
+    }
+
+    /// <summary>
+    /// A left release on the list acts on the row under it only if the press began on that same row, as a button clicks
+    /// only when pressed and released on it. (A press begun elsewhere - the strip, the tile area's background, the window's
+    /// margin, another row - then slid onto a row and released there started it.)
+    /// </summary>
     void OnAppClick(object s, MouseButtonEventArgs e)
     {
+        var pressed = _pressRow;
+        _pressRow = null;   // one release per press
         // The release that ends a tile drag over the list is the drop, never a launch.
         if (_drag || (DateTime.Now - _dragEndedAt).TotalMilliseconds < 300) return;
-        switch (RowAt(e.OriginalSource))
+        // Nor while the strip is open over the list, blurred (a press on a row, then the strip opened from the keyboard).
+        if (_railExpanded) return;
+        var row = RowAt(e.OriginalSource);
+        if (row == null || row != pressed) return;
+        switch (row)
         {
             case { App: { } a }: LaunchApp(a); break;                       // Windows 10 launches on single click
             case { IsFolder: true } folder: ToggleFolder(folder); e.Handled = true; break;
@@ -769,9 +2483,21 @@ public partial class StartMenu : Window
         }
     }
 
+    /// <summary>A right press on a list row: remembered, so that only a right release on that same row opens its menu (OnAppRightClick).</summary>
+    void OnAppRightDown(object s, MouseButtonEventArgs e) => _rightPressRow = RowAt(e.OriginalSource);
+
+    /// <summary>
+    /// A right release on a row opens its menu only if the right press began on that same row, and never while the strip is open
+    /// over the list. (A right press on the open strip, let go on the blurred list beside it, opened the menu of a row hidden
+    /// under the strip; the menu does not name its app.)
+    /// </summary>
     void OnAppRightClick(object s, MouseButtonEventArgs e)
     {
-        if (RowAt(e.OriginalSource) is not { App: { } a }) return;
+        var pressed = _rightPressRow;
+        _rightPressRow = null;
+        if (_railExpanded) return;
+        if (RowAt(e.OriginalSource) is not { App: { } a } row || row != pressed) return;
+        if (a.IsControlPanel) return;   // a search result only: not pinned, and no file to show or run as administrator
         var m = new ContextMenu();
         m.Items.Add(IsPinned(a.Path)
             ? MenuItemFor("Unpin from Start", () => RemoveTile(AppTiles().First(t => t.App.Path.Equals(a.Path, StringComparison.OrdinalIgnoreCase))))
@@ -948,10 +2674,12 @@ public partial class StartMenu : Window
         Mouse.Capture(Root, CaptureMode.SubTree);   // keep receiving moves even outside the tile
     }
 
-    /// <summary>A press on a list row: remembered so that moving the mouse can turn it into a drag.</summary>
+    /// <summary>A press on a list row: remembered, so that only a release on that same row acts on it (OnAppClick), and so that moving the mouse can turn it into a drag.</summary>
     void OnAppDown(object s, MouseButtonEventArgs e)
     {
-        _listApp = RowAt(e.OriginalSource)?.App;
+        _pressRow = RowAt(e.OriginalSource);
+        // A Control Panel entry cannot be pinned, so it cannot be dragged to the tiles either.
+        _listApp = _pressRow?.App is { IsControlPanel: false } app ? app : null;
         _downPos = e.GetPosition(Root);
     }
 
@@ -990,6 +2718,7 @@ public partial class StartMenu : Window
     {
         if (_movingGroup != null) { EndGroupMove(); return; }
         _listApp = null;
+        _pressRow = null;   // the press is over, wherever it was let go (a drag's drop included)
         if (_drag) { EndDrag(); return; }
         if (_pressed == null) return;
 

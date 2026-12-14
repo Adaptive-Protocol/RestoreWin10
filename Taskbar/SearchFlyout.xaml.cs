@@ -33,9 +33,15 @@ public partial class SearchFlyout : Window
             Personalization.Follow(this, Personalization.Kind.Flyout);
         };
         SizeChanged += (_, _) => { if (_above && IsVisible) Top = _slotBottomDip - ActualHeight; };
+        // The Control Panel entries are read at the first search; the open results take them in when they arrive.
+        _menu.SearchSourcesChanged += OnSourcesChanged;
+        Closed += (_, _) => _menu.SearchSourcesChanged -= OnSourcesChanged;
 
         new WindowInteropHelper(this).EnsureHandle();
     }
+
+    // New Control Panel entries arrived: the results are redrawn, and the row the user had chosen stays chosen.
+    void OnSourcesChanged() { if (IsVisible) Refresh(keepSelected: (Results.SelectedItem as AppEntry)?.Path); }
 
     /// <summary>Opens over the slot at <paramref name="slotPx"/> (screen pixels) with <paramref name="text"/> selected.</summary>
     public void Open(Rect slotPx, bool above, string text)
@@ -79,13 +85,15 @@ public partial class SearchFlyout : Window
         return p.X >= Left * s && p.X <= (Left + ActualWidth) * s && p.Y >= Top * s && p.Y <= (Top + ActualHeight) * s;
     }
 
-    void Refresh()
+    void Refresh(string? keepSelected = null)
     {
         var q = Input.Text.Trim();
         Hint.Visibility = q.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         IReadOnlyList<AppEntry> items = q.Length == 0 ? Array.Empty<AppEntry>() : _menu.Find(q, 8);
         Results.ItemsSource = items;
-        Results.SelectedIndex = items.Count > 0 ? 0 : -1;
+        int kept = keepSelected == null ? -1 : items.ToList().FindIndex(i => i.Path.Equals(keepSelected, StringComparison.OrdinalIgnoreCase));
+        Results.SelectedIndex = kept >= 0 ? kept : items.Count > 0 ? 0 : -1;
+        Header.Text = items.Any(i => i.IsControlPanel) ? (items.All(i => i.IsControlPanel) ? "Control Panel" : "Apps and Control Panel") : "Apps";
         Header.Visibility = items.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         Empty.Visibility = items.Count == 0 && q.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         Pane.Visibility = items.Count > 0 || q.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -112,7 +120,7 @@ public partial class SearchFlyout : Window
     {
         int n = Results.Items.Count;
         if (n == 0) return;
-        Results.SelectedIndex = ((Results.SelectedIndex + delta) % n + n) % n;
+        Results.SelectedIndex = StartMenu.NextRow(Results.SelectedIndex, delta, n);
     }
 
     void OnResultClick(object s, MouseButtonEventArgs e)

@@ -46,8 +46,16 @@
             <DataTemplate>
               <StackPanel Orientation="Horizontal" Height="40" Margin="14,0,0,0">
                 <Image Source="{Binding Icon}" Width="24" Height="24" Margin="0,0,12,0"/>
-                <TextBlock Text="{Binding Name}" FontSize="13" Foreground="{DynamicResource Fg}" VerticalAlignment="Center"
-                           TextTrimming="CharacterEllipsis" MaxWidth="220"/>
+                <StackPanel VerticalAlignment="Center">
+                  <TextBlock Text="{Binding Name}" FontSize="13" Foreground="{DynamicResource Fg}" TextTrimming="CharacterEllipsis" MaxWidth="220"/>
+                  <TextBlock Text="{Binding Subtitle}" FontSize="11" Foreground="{DynamicResource FgDim}" TextTrimming="CharacterEllipsis" MaxWidth="220">
+                    <TextBlock.Style>
+                      <Style TargetType="TextBlock">
+                        <Style.Triggers><DataTrigger Binding="{Binding Subtitle}" Value="{x:Null}"><Setter Property="Visibility" Value="Collapsed"/></DataTrigger></Style.Triggers>
+                      </Style>
+                    </TextBlock.Style>
+                  </TextBlock>
+                </StackPanel>
               </StackPanel>
             </DataTemplate>
           </ListBox.ItemTemplate>

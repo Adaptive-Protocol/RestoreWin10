@@ -22,7 +22,7 @@ static class AppBar
     [DllImport("shlwapi.dll")] static extern nint SHLockShared(nint handle, uint pid);
     [DllImport("shlwapi.dll")] static extern bool SHUnlockShared(nint view);
     [DllImport("shlwapi.dll")] static extern bool SHFreeShared(nint handle, uint pid);
-    [DllImport("user32.dll")] static extern nint SendMessageTimeout(nint h, uint msg, nint w, nint l, int flags, int timeoutMs, out nint result);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern nint SendMessageTimeout(nint h, uint msg, nint w, nint l, int flags, int timeoutMs, out nint result);
 
     const uint WM_COPYDATA = 0x4A;
     const int ABM_QUERYPOS = 2, ABM_SETPOS = 3, ABM_GETTASKBARPOS = 5;

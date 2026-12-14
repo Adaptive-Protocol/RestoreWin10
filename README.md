@@ -29,7 +29,7 @@
 **Start menu**
 - Windows 10 app list: Recently added, Most used, A–Z with the letter grid
 - Tiles in groups, tile folders, drag to rearrange
-- Account and power menus, your Start folders, search (apps and Run-box commands)
+- Account and power menus, your Start folders, search (apps, Run-box commands, Control Panel items and tasks)
 
 **Taskbar**
 - Windows 10 look, with Clear, Acrylic, Opaque or Normal styles
@@ -64,6 +64,7 @@
 * Its two scheduled tasks (start at sign-in, and start again after a crash or after another program ended it) run with
   your normal rights; only administrators can change them
 * Settings, jump lists and program task lists are size-limited and validated before use
+* Control Panel is read in a separate, short-lived helper process; only exact Control Panel ids are opened
 * No network access at all
 
 Code comments refer to the findings of an internal threat-model review by ID (for example *F-09*, *V2-02*).
@@ -85,6 +86,7 @@ before it becomes known. Use [issues](../../issues) for everything else.
 - System tray icons such as Bluetooth are not hosted
 - Taskbar is always at the bottom and locked
 - Explorer's ribbon can't be restored without injecting into Explorer
+- Search does not cover Settings pages or files
 
 ## Building from source
 

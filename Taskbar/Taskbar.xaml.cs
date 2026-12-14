@@ -246,7 +246,7 @@ public partial class Taskbar : Window
     long _dockedAt;
     readonly Queue<long> _workFixes = new();   // when the work area last had to be set directly (to back off if Explorer fights it)
 
-    [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint action, uint param, ref Win.RECT rect, uint winIni);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool SystemParametersInfo(uint action, uint param, ref Win.RECT rect, uint winIni);
 
     /// <summary>
     /// Every few seconds: is this bar's strip still kept clear of maximised windows? It should be (see AppBar.cs for

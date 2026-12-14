@@ -89,11 +89,11 @@ public sealed class TrayHost : IDisposable
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern nint CreateWindowEx(int exStyle, string cls, string title, int style, int x, int y, int w, int h, nint parent, nint menu, nint inst, nint param);
     [DllImport("user32.dll")] static extern bool DestroyWindow(nint h);
-    [DllImport("user32.dll")] static extern nint DefWindowProc(nint h, uint m, nint w, nint l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern nint DefWindowProc(nint h, uint m, nint w, nint l);
     [DllImport("user32.dll")] static extern bool IsWindow(nint h);
     [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(uint pid);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT p);
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern nint SendMessageTimeout(nint h, uint msg, nint w, nint l, int flags, int timeoutMs, out nint result);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern nint GetModuleHandle(string? name);
 

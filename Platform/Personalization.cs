@@ -178,6 +178,7 @@ static class Personalization
         var p = Current;
         bool l = p.Light;
         r["Fg"] = B(l ? 0xFF000000 : 0xFFFFFFFF);
+        r["FocusInner"] = B(l ? 0xFFFFFFFF : 0xFF000000);   // the inner line of Start's keyboard focus frame (its outer 2 pixels are Fg)
         r["FgDim"] = B(l ? 0x99000000 : 0xB3FFFFFF);
         r["FgFaint"] = B(l ? 0x73000000 : 0x80FFFFFF);
         r["Hover"] = B(l ? 0x1A000000 : 0x33FFFFFF);

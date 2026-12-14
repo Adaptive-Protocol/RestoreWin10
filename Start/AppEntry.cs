@@ -23,25 +23,72 @@ public sealed class AppEntry
     /// <summary>Store / system app launched through its AppUserModelID rather than a shortcut file.</summary>
     public bool IsStore => Path.StartsWith("shell:AppsFolder", StringComparison.OrdinalIgnoreCase);
     public bool IsShortcut => Path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase);
+    /// <summary>A Control Panel item or task (ControlPanelIndex): found by search only, opened by File Explorer.</summary>
+    public bool IsControlPanel => _isControlPanel ??= Launcher.IsControlPanelEntry(Path);
+    bool? _isControlPanel;   // (Path never changes once set)
+    /// <summary>For Control Panel entries: "file,index" of the icon Windows names for it, read as data.</summary>
+    public string? IconSource { get; init; }
+    /// <summary>A second line under the name in search results ("Control Panel"), or null.</summary>
+    public string? Subtitle => IsControlPanel ? "Control Panel" : null;
     /// <summary>The A–Z group it is listed under (see <see cref="AppList.KeyOf"/>).</summary>
     public string Letter => AppList.KeyOf(Name);
 
     /// <summary>The executable's bare name ("regedit"), so typing it finds the app whatever its shortcut is called.</summary>
     public string Alias => Target == null ? "" : System.IO.Path.GetFileNameWithoutExtension(Target);
 
-    public bool Matches(string q) =>
-        Name.Contains(q, StringComparison.CurrentCultureIgnoreCase) ||
-        (Alias.Length > 0 && Alias.StartsWith(q, StringComparison.OrdinalIgnoreCase));
+    public bool Matches(string q) => Rank(q) < NoMatch;
 
-    /// <summary>0 = the name starts with the query, 1 = the executable name does, 2 = the name merely contains it.</summary>
-    public int Rank(string q) =>
-        Name.StartsWith(q, StringComparison.CurrentCultureIgnoreCase) ? 0 :
-        Alias.StartsWith(q, StringComparison.OrdinalIgnoreCase) ? 1 : 2;
+    /// <summary>How well a query matches, best first (see <see cref="Rank"/>).</summary>
+    public const int NameStart = 0, AliasStart = 1, WordStart = 2, Inside = 3, NoMatch = 4;
+
+    /// <summary>
+    /// <see cref="NameStart"/>: the name starts with the query; <see cref="AliasStart"/>: the executable's name does;
+    /// <see cref="WordStart"/>: a word in the name does ("env" in "Edit the system environment variables");
+    /// <see cref="Inside"/>: the name merely contains it; otherwise <see cref="NoMatch"/>. A Control Panel entry needs a
+    /// word start for queries under three characters, so "ed" does not list every entry with "ed" somewhere inside a word.
+    /// Control Panel entries match on their name only (their path is an id, never searched).
+    /// </summary>
+    public int Rank(string q)
+    {
+        if (Name.StartsWith(q, StringComparison.CurrentCultureIgnoreCase)) return NameStart;
+        if (Alias.Length > 0 && Alias.StartsWith(q, StringComparison.OrdinalIgnoreCase)) return AliasStart;
+        if (!Name.Contains(q, StringComparison.CurrentCultureIgnoreCase)) return NoMatch;
+        if (WordStartsWith(Name, q)) return WordStart;
+        return IsControlPanel && q.Length < 3 ? NoMatch : Inside;
+    }
+
+    /// <summary>Whether a word inside <paramref name="name"/> (after a space, hyphen, bracket...) starts with <paramref name="q"/>.</summary>
+    internal static bool WordStartsWith(string name, string q)
+    {
+        for (int i = 1; i < name.Length; i++)
+            if (!char.IsLetterOrDigit(name[i - 1]) && char.IsLetterOrDigit(name[i]) &&
+                name.AsSpan(i).StartsWith(q, StringComparison.CurrentCultureIgnoreCase)) return true;
+        return false;
+    }
 
     // ---------- icons ----------
 
     static readonly ConcurrentDictionary<string, BitmapSource?> Cache = new();
-    public BitmapSource? Icon => Cache.GetOrAdd(Path, LoadIcon);
+    public BitmapSource? Icon =>
+        Cache.TryGetValue(Path, out var icon) ? icon
+        : Cache.GetOrAdd(Path, IsControlPanel ? ControlPanelIcon(IconSource) : LoadIcon(Path));
+
+    /// <summary>A Control Panel entry's icon from the file Windows names for it (read as data, never run); otherwise
+    /// Control Panel's own icon.</summary>
+    internal static BitmapSource? ControlPanelIcon(string? source) => IconFromSource(source) ?? PanelIcon.Value;
+
+    /// <summary>Control Panel's own icon, read once and shared by every entry without one of its own.</summary>
+    static readonly Lazy<BitmapSource?> PanelIcon = new(() => { try { return FileIcon(Launcher.Sys("control.exe")); } catch { return null; } });
+
+    /// <summary>
+    /// The icon "file,index" names, read from the file as data, or null: no stand-in of any kind. The file must still be
+    /// in a folder ControlPanelIndex reads icons from (checked when the list was read, and again here).
+    /// </summary>
+    internal static BitmapSource? IconFromSource(string? source)
+    {
+        if (ControlPanelIndex.SplitIconSource(source) is not { } s || !ControlPanelIndex.IconFileAllowed(s.File)) return null;
+        try { return ExtractIcon(s.File, s.Index); } catch { return null; }
+    }
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern uint PrivateExtractIcons(string file, int index, int cx, int cy, nint[] icons, uint[]? ids, uint n, uint flags);
@@ -54,16 +101,19 @@ public sealed class AppEntry
         return bs;
     }
 
-    /// <summary>A file's own icon (executables, .msc consoles, documents).</summary>
-    static BitmapSource? FileIcon(string file, int index = 0)
+    /// <summary>The icon at <paramref name="index"/> in <paramref name="file"/>, or null.</summary>
+    static BitmapSource? ExtractIcon(string file, int index)
     {
         var h = new nint[1];
         if (PrivateExtractIcons(file, index, 48, 48, h, null, 1, 0) > 0 && h[0] != 0)
         {
             try { return FromHandle(h[0]); } finally { DestroyIcon(h[0]); }
         }
-        return IconHelper.AssociatedIcon(file);
+        return null;
     }
+
+    /// <summary>A file's own icon (executables, .msc consoles, documents), or the icon of its kind of file.</summary>
+    static BitmapSource? FileIcon(string file, int index = 0) => ExtractIcon(file, index) ?? IconHelper.AssociatedIcon(file);
 
     /// <summary>Icon of the shortcut's target, without the shortcut-arrow overlay.</summary>
     static BitmapSource? LoadIcon(string path)
@@ -112,7 +162,7 @@ public sealed class AppEntry
 
     // ---------- launching ----------
 
-    public void Launch() => Launcher.Item(Path);
+    public void Launch() { if (IsControlPanel) Launcher.ControlPanel(Path); else Launcher.Item(Path); }
 
     /// <summary>The executable this entry starts, or null (Store apps, folders, control panel items...).</summary>
     public string? TargetExe()
@@ -256,6 +306,9 @@ public sealed class AppEntry
     static extern uint SearchPath(string? path, string fileName, string? extension, uint bufferLength, System.Text.StringBuilder buffer, nint filePart);
 
     static readonly Dictionary<string, AppEntry?> CommandCache = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Forgets what typed commands were found to be (the PATH changed: EnvironmentRefresh).</summary>
+    public static void ForgetCommands() { lock (CommandCache) CommandCache.Clear(); }
 
     /// <summary>
     /// What the Run box would start for <paramref name="typed"/> ("regedit", "msconfig", "services.msc"): looked up

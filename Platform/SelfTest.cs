@@ -54,6 +54,12 @@ static class SelfTest
               Launcher.ThroughShell(new(@"C:\Windows\System32\notepad.exe") { UseShellExecute = true }) &&
               Launcher.ThroughShell(new(Launcher.Explorer) { UseShellExecute = true, Verb = "runas" }) &&
               Launcher.ThroughShell(new("ms-settings:home") { UseShellExecute = true }));
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        Check("Windows PowerShell opens in the user's folder, and in System32 when elevated; other programs start in System32",
+              string.Equals(Launcher.StartFolder(Launcher.PowerShell, false), home, StringComparison.OrdinalIgnoreCase) &&
+              Launcher.StartFolder(Launcher.PowerShell, true) == Launcher.System32 &&
+              string.Equals(Launcher.StartFolder(Launcher.PowerShell.ToUpperInvariant(), false), home, StringComparison.OrdinalIgnoreCase) &&
+              Launcher.StartFolder(Launcher.Sys("Taskmgr.exe"), false) == Launcher.System32);
 
         // ---- state.json validation ----
         const string json = """
@@ -464,6 +470,193 @@ static class SelfTest
             Check("revive: counts only ends from outside within the last 30 minutes (not restarts, crashes or older ones)",
                   CrashLog.CountForcedEnds(notes, at, TimeSpan.FromMinutes(30)) == 1 && CrashLog.CountForcedEnds(notes, at, TimeSpan.FromMinutes(40)) == 2);
         }
+        // ---- search finds Windows' Control Panel items and tasks; only their exact id forms are opened ----
+        {
+            const string task = Launcher.ControlPanelTasks, items = Launcher.ControlPanelItems;
+            const string envTask = "{E2394C16-F45A-496F-83CC-49E163281662}", accountTask = "{37092408-D49C-451D-B56D-78B243DC475C}";
+            const string power = "::{025A5937-A6BE-4686-A844-36FE4BEC8B6D}", fontsId = "::{BD84B380-8CA2-1069-AB1D-08000948F534}";
+            Check("Control Panel: a task and an item by their ids are accepted, in either letter case",
+                  Launcher.IsControlPanelEntry(task + envTask) && Launcher.IsControlPanelEntry(items + power) &&
+                  Launcher.IsControlPanelEntry(items + fontsId.ToLowerInvariant()));
+            Check("Control Panel: look-alikes are refused (other folders, extra parts, commands, paths, plain names)",
+                  !Launcher.IsControlPanelEntry(task + envTask + "\\x") && !Launcher.IsControlPanelEntry(task + "calc") &&
+                  !Launcher.IsControlPanelEntry(items + @"..\..\Windows") && !Launcher.IsControlPanelEntry(items + "Fonts") &&
+                  !Launcher.IsControlPanelEntry(items + "Fonts & calc") && !Launcher.IsControlPanelEntry(items + "::{025A5937}") &&
+                  !Launcher.IsControlPanelEntry("shell:" + items + power) && !Launcher.IsControlPanelEntry(@"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}") &&
+                  !Launcher.IsControlPanelEntry(@"C:\Windows\System32\control.exe") && !Launcher.IsControlPanelEntry(null) &&
+                  !Launcher.IsControlPanelEntry(items + new string('a', 41)));
+            // What Guid.TryParseExact lets through (white space around the id, "0x" or "+" inside a part) is refused too.
+            string[] odd = { envTask + " ", envTask + "\t", envTask + "\r\n", envTask + "\u00A0", " " + envTask, "\t" + envTask,
+                             "{0x394C16-F45A-496F-83CC-49E163281662}", "{+2394C16-F45A-496F-83CC-49E163281662}",
+                             "{E2394C16-F45A-496F-83CC-49E16328166}", "{E2394C16F-45A-496F-83CC-49E163281662}",
+                             "E2394C16-F45A-496F-83CC-49E163281662", "(E2394C16-F45A-496F-83CC-49E163281662)",
+                             "{E2394C16-F45A-496F-83CC-49E16328166G}", "{E2394C16-F45A-496F-83CC-49E1632816\u0661\u0662}" };
+            Check($"Control Panel: ids with anything extra or odd in them are refused ({odd.Length} forms)",
+                  odd.All(g => !Launcher.IsControlPanelEntry(task + g) && !Launcher.IsControlPanelEntry(items + "::" + g)));
+            Check("Control Panel: anything else is refused before File Explorer is asked", !Launcher.ControlPanel(@"C:\Windows\System32\calc.exe"));
+
+            // Read here (the helper's own code), then through the helper process as the shell does: the same entries.
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var inProcess = ControlPanelIndex.ReadHere();
+            long readMs = sw.ElapsedMilliseconds;
+            int nameless = inProcess.Dropped.Count(d => d.StartsWith("no name of its own: ", StringComparison.Ordinal));
+            Check($"Control Panel: every entry Windows lists is kept but those with no name of their own ({inProcess.Listed} listed, {inProcess.Entries.Count} kept, {nameless} with no name, in {readMs} ms)" +
+                  string.Concat(inProcess.Problems.Concat(inProcess.Dropped.Where(d => !d.StartsWith("no name of its own: ", StringComparison.Ordinal))).Take(3).Select(p => "; " + p)),
+                  inProcess.Problems.Count == 0 && inProcess.Dropped.Count == nameless && inProcess.Listed > 0 && inProcess.Entries.Count + nameless == inProcess.Listed);
+            sw.Restart();
+            var read = ControlPanelIndex.Load();
+            Check($"Control Panel: the helper process reads the same entries ({read.Counts}, in {sw.ElapsedMilliseconds} ms){(read.Failure == null ? "" : ": " + read.Failure)}",
+                  read.Failure == null && read.Problems.Count == 0 && read.Refused == 0 && read.Listed == inProcess.Listed &&
+                  read.Entries.Select(e => e.Path).SequenceEqual(inProcess.Entries.Select(e => e.Path)) &&
+                  read.Entries.Select(e => e.Name).SequenceEqual(inProcess.Entries.Select(e => e.Name)));
+            // Every entry opens the way search opens it: an item by name through File Explorer (its name must parse back), a
+            // task through the opening helper, which finds it in Windows' own list. (2.1.0's first build handed tasks to File
+            // Explorer too; it cannot parse a task's name, and showed Documents for every one.)
+            var viaHelper = inProcess.Entries.Where(e => Launcher.OpensThroughHelper(e.Path)).Select(e => e.Path).ToList();
+            var viaExplorer = inProcess.Entries.Where(e => !Launcher.OpensThroughHelper(e.Path)).Select(e => e.Path).ToList();
+            sw.Restart();
+            int parsed = viaExplorer.Count(ControlPanelIndex.ParsesBack), found = ControlPanelIndex.TasksFound(viaHelper);
+            int taskNamesParsing = viaHelper.Count(ControlPanelIndex.ParsesBack);
+            Check($"Control Panel: every entry opens the way search opens it ({parsed} of {viaExplorer.Count} items by name through File Explorer, " +
+                  $"{found} of {viaHelper.Count} tasks found by the opening helper; {taskNamesParsing} task names parse back; {sw.ElapsedMilliseconds} ms)",
+                  viaExplorer.Count > 0 && viaHelper.Count > 0 && parsed == viaExplorer.Count && found == viaHelper.Count);
+            // Control Panel code may start a program that runs on (here PING, half a minute): it must not keep search waiting.
+            var childStart = DateTime.Now;
+            sw.Restart();
+            var withChild = ControlPanelIndex.LoadWithChildTest();
+            Check($"Control Panel: a program started inside the helper cannot keep search waiting ({sw.ElapsedMilliseconds} ms){(withChild.Failure == null ? "" : ": " + withChild.Failure)}",
+                  withChild.Failure == null && withChild.Entries.Count == read.Entries.Count && sw.ElapsedMilliseconds < 10_000);
+            // ...and that program ends with the helper (the helper's job): nothing the folders' code starts stays behind.
+            int PingsSince() => System.Diagnostics.Process.GetProcessesByName("PING").Count(p =>
+            {
+                using (p) { try { return p.StartTime >= childStart; } catch { return false; } }
+            });
+            var gone = System.Diagnostics.Stopwatch.StartNew();
+            while (PingsSince() > 0 && gone.ElapsedMilliseconds < 3000) Thread.Sleep(50);
+            int pingsLeft = PingsSince();
+            Check($"Control Panel: a program started inside the helper ends with it ({(pingsLeft == 0 ? $"none left {gone.ElapsedMilliseconds} ms after the read" : $"{pingsLeft} still running after 3 s")})",
+                  pingsLeft == 0);
+            // Something other than the helper may hold its output open (here this process, given a copy by the helper): the
+            // read is given up a moment after the helper is ended, so search can read the list again later. (The copy stays
+            // open in this process until it exits.)
+            ControlPanelIndex.Result? held = null;
+            var heldWatch = System.Diagnostics.Stopwatch.StartNew();
+            var heldRead = new Thread(() => held = ControlPanelIndex.LoadWithHeldOutputTest()) { IsBackground = true };
+            heldRead.Start();
+            bool heldEnded = heldRead.Join(10_000);
+            Check($"Control Panel: a read whose output something else keeps open is given up after the helper is ended ({(heldEnded ? heldWatch.ElapsedMilliseconds + " ms" : "still waiting after 10 s")}{(held?.Failure is { } heldWhy ? ": " + heldWhy : "")})",
+                  heldEnded && held?.Failure?.Contains("given up") == true && heldWatch.ElapsedMilliseconds >= 2000);
+            var panel = read.Entries;
+            AppEntry? Entry(string path) => panel.FirstOrDefault(p => p.Path.Equals(path, StringComparison.OrdinalIgnoreCase));
+            var system = Entry(task + envTask);
+            var account = Entry(task + accountTask);
+            var fonts = Entry(items + fontsId);
+            Check($"Control Panel: both environment-variable tasks are there, and Fonts in its id form ('{system?.Name}', '{account?.Name}', '{fonts?.Name}')",
+                  system != null && account != null && fonts != null);
+            Check("Control Panel: an entry is found by the start of its name, in any language, and never by its id",
+                  system != null && system.Matches(system.Name[..3]) && !system.Matches("e2394c16") && !system.Matches("49E163") &&
+                  fonts != null && fonts.Matches(fonts.Name[..3]) && !fonts.Matches("BD84B"));
+
+            var winFile = Path.Combine(Environment.SystemDirectory, "shell32.dll");
+            Check($"Control Panel: icons come from the file Windows names ({read.PlainIcons} of {panel.Count} show Control Panel's own)",
+                  system?.IconSource is { Length: > 0 } && AppEntry.IconFromSource(system.IconSource) != null &&
+                  AppEntry.IconFromSource(winFile + ",99999") == null && read.PlainIcons * 10 < panel.Count &&
+                  AppEntry.ControlPanelIcon(null) != null && ReferenceEquals(AppEntry.ControlPanelIcon(null), AppEntry.ControlPanelIcon("nonsense")));
+            // Real files, so that only the folder rule can refuse them: a copy of control.exe (which has an icon) outside
+            // those folders, and shell32.dll itself reached by a detour through "..".
+            var windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            var detour = Path.Combine(windowsDir, "..", Path.GetFileName(windowsDir), "System32", "shell32.dll");
+            var outside = Path.Combine(Path.GetTempPath(), $"RestoreWin10.SelfTest.{Environment.ProcessId}.exe");
+            try
+            {
+                File.Copy(Launcher.Sys("control.exe"), outside, overwrite: true);
+                Check("Control Panel: icons are read only from files in the Windows and Program Files folders, never elsewhere or by a detour",
+                      ControlPanelIndex.IconSourceAllowed(winFile + ",-16") && AppEntry.IconFromSource(Launcher.Sys("control.exe") + ",0") != null &&
+                      File.Exists(outside) && !ControlPanelIndex.IconSourceAllowed(outside + ",0") && AppEntry.IconFromSource(outside + ",0") == null &&
+                      File.Exists(detour) && !ControlPanelIndex.IconSourceAllowed(detour + ",0") && AppEntry.IconFromSource(detour + ",0") == null &&
+                      !ControlPanelIndex.IconSourceAllowed(@"\\server\share\a.dll,0") && !ControlPanelIndex.IconSourceAllowed(winFile) &&
+                      !ControlPanelIndex.IconSourceAllowed(winFile + ",x") &&
+                      !ControlPanelIndex.IconSourceAllowed(Path.Combine(Environment.SystemDirectory, "no-such-file.dll") + ",0"));
+            }
+            finally { try { File.Delete(outside); } catch { } }
+            var culture = System.Globalization.CultureInfo.CurrentCulture;
+            try
+            {
+                var tilde = (System.Globalization.CultureInfo)System.Globalization.CultureInfo.InvariantCulture.Clone();
+                tilde.NumberFormat.NegativeSign = "~";   // a display language whose minus sign is not "-"
+                System.Globalization.CultureInfo.CurrentCulture = tilde;
+                Check("Control Panel: an icon's index reads the same in any display language",
+                      ControlPanelIndex.SplitIconSource(winFile + ",-16") is { Index: -16 } s && s.File == winFile &&
+                      ControlPanelIndex.SplitIconSource(winFile + ",~16") == null && ControlPanelIndex.SplitIconSource("-16") == null);
+            }
+            finally { System.Globalization.CultureInfo.CurrentCulture = culture; }
+
+            // The helper's answer is data: checked line by line.
+            string good = "E\tEnvironment\t" + task + envTask + "\t" + winFile + ",-16";
+            string Answer(params string[] lines) => string.Join("\n", lines.Prepend("RestoreWin10 Control Panel index 1")) + "\n";
+            var p1 = ControlPanelIndex.Parse(Answer(good, "N\t1", "END"));
+            Check("Control Panel: the helper's answer is understood only in its own form (a header, known lines, an end)",
+                  p1.Failure == null && p1.Entries.Count == 1 && p1.Listed == 1 && p1.Entries[0].IconSource != null &&
+                  ControlPanelIndex.Parse(Answer(good, "N\t1")).Failure != null &&                                // cut short
+                  ControlPanelIndex.Parse(Answer(good, "END").Replace("index 1", "index 2")).Failure != null &&    // another format
+                  ControlPanelIndex.Parse(Answer(good, "X\ta", "END")).Failure != null &&                         // a line it does not know
+                  ControlPanelIndex.Parse(Answer(good, "END", good)).Failure != null &&                           // more after the end
+                  ControlPanelIndex.Parse(Answer(good, "E\ta\tb\tc\td", "END")).Failure != null &&                // a field too many
+                  ControlPanelIndex.Parse(Answer(good, "E\t" + new string('x', 3000) + "\t\t", "END")).Failure != null &&   // an overlong line
+                  ControlPanelIndex.Parse(Answer("E\tCalc\tC:\\Windows\\System32\\calc.exe\t", "END")).Failure != null &&     // nothing usable
+                  ControlPanelIndex.Parse("").Failure != null);
+            var p2 = ControlPanelIndex.Parse(Answer(good, "E\tCalc\tC:\\Windows\\System32\\calc.exe\t", "E\tBell\u0007\t" + task + accountTask + "\t",
+                                                    "E\tTwice\t" + task + envTask + "\t", "E\tFar icon\t" + items + power + "\t\\\\server\\share\\a.dll,0", "END"));
+            Check("Control Panel: entries that are not exact ids, have odd names or come twice are refused; an icon from elsewhere is not read",
+                  p2.Failure == null && p2.Entries.Count == 2 && p2.Refused == 3 && p2.PlainIcons == 1 && p2.Entries[1].IconSource == null);
+            // Entries Windows names only by their id ("::{21EC2020-...}\::{38A98528-...}") are never listed, as their id would
+            // match "a" or "b": not in what either read kept, and refused when the helper's answer holds one.
+            var idNamed = ControlPanelIndex.Parse(Answer(good, "E\t" + items + power + "\t" + items + power + "\t",
+                                                         "E\t{025A5937-A6BE-4686-A844-36FE4BEC8B6D}\t" + task + accountTask + "\t", "END"));
+            Check($"Control Panel: an entry with no name of its own (named by its id) is never listed ({nameless} on this PC left out)",
+                  inProcess.Entries.Concat(read.Entries).All(e => !ControlPanelIndex.IsId(e.Name)) &&
+                  idNamed.Failure == null && idNamed.Entries.Count == 1 && idNamed.Refused == 2);
+            // A read with nothing usable still says why: the folders' error codes and what was left out reach crash.log.
+            var unread = ControlPanelIndex.Parse(Answer("P\titems: the folder could not be listed (0x80070005)", "D\tno id form: " + items + "Fonts", "N\t1", "END"));
+            var unreadNote = StartMenu.ControlPanelNote(unread) ?? "";
+            Check("Control Panel: a read with nothing usable keeps Windows' error codes and what was left out, and crash.log gets them",
+                  unread.Failure != null && unread.Problems.Count == 1 && unread.Dropped.Count == 1 && unread.Listed == 1 &&
+                  unreadNote.Contains("not read") && unreadNote.Contains("0x80070005") && unreadNote.Contains("no id form"));
+            // Failed reads are tried again ever more rarely; one that works starts that over.
+            var cpWaits = new List<long>();
+            int cpFailures = 0;
+            foreach (var failedRead in new[] { true, true, true, true, false, true })
+            {
+                (cpFailures, var cpWait) = StartMenu.AfterControlPanelRead(cpFailures, failedRead);
+                cpWaits.Add(cpWait / 60_000);
+            }
+            Check($"search: a failed Control Panel read is tried again after 5 minutes, then 15, then hourly; one that works starts over ({string.Join(", ", cpWaits)} min)",
+                  cpWaits.SequenceEqual(new long[] { 5, 15, 60, 60, 60, 5 }));
+
+            // Ranking, and the taskbar box's eight places.
+            var cp = new AppEntry { Name = "Edit the system environment variables", Path = task + envTask };
+            var app = new AppEntry { Name = "Credential Manager", Path = @"C:\x\a.lnk" };
+            Check("search: the start of the name ranks first, then a word's start, then anywhere inside; short queries find Control Panel entries by a word's start only",
+                  cp.Rank("Edit") == AppEntry.NameStart && cp.Rank("env") == AppEntry.WordStart && cp.Rank("ironment") == AppEntry.Inside &&
+                  cp.Rank("vi") == AppEntry.NoMatch && cp.Rank("va") == AppEntry.WordStart && cp.Rank("zz") == AppEntry.NoMatch &&
+                  app.Rank("ed") == AppEntry.Inside && app.Rank("man") == AppEntry.WordStart);
+            var nine = Enumerable.Range(1, 9).Select(i => new AppEntry { Name = $"App {i} env", Path = $@"C:\x\{i}.lnk" }).ToList();
+            var strong = new AppEntry { Name = "Environment variables", Path = task + accountTask };
+            var weak = new AppEntry { Name = "Reenvisioned", Path = items + power };
+            var many = StartMenu.Arrange(nine.Append(strong).Append(weak).ToList(), "env", 8);
+            var few = StartMenu.Arrange(nine.Take(2).Append(strong).Append(weak).ToList(), "env", 8);
+            var none = StartMenu.Arrange(nine.Append(weak).ToList(), "env", 8);
+            Check("search: in the taskbar box a Control Panel entry whose name or word starts with the query keeps a place; one that merely contains it never takes an app's",
+                  many.Count == 8 && many.Contains(strong) && !many.Contains(weak) && many.Count(a => !a.IsControlPanel) == 7 &&
+                  few.Count == 4 && few[2] == strong && few[3] == weak && none.Count == 8 && !none.Contains(weak));
+            Check("search: results redrawn with the same Control Panel list are recognised as unchanged",
+                  StartMenu.SameEntries(panel, panel.ToList()) && !StartMenu.SameEntries(panel, panel.Skip(1).ToList()) &&
+                  !StartMenu.SameEntries(new() { cp }, new() { new AppEntry { Name = cp.Name, Path = cp.Path, IconSource = winFile + ",0" } }));
+            Check("search: in both boxes the arrows go round: one row on, from the last row to the first and back; from no row, Down starts at the first and Up at the last",
+                  StartMenu.NextRow(0, 1, 3) == 1 && StartMenu.NextRow(2, 1, 3) == 0 && StartMenu.NextRow(0, -1, 3) == 2 && StartMenu.NextRow(1, -1, 3) == 0 &&
+                  StartMenu.NextRow(-1, 1, 3) == 0 && StartMenu.NextRow(-1, -1, 3) == 2 && StartMenu.NextRow(0, 1, 1) == 0 && StartMenu.NextRow(0, -1, 1) == 0 &&
+                  StartMenu.NextRow(-1, 1, 0) == -1);
+        }
         // ---- the self-check sees files mapped into this process, and leaves Windows, .NET and its own folder out ----
         {
             var probe = Path.Combine(Path.GetTempPath(), $"RestoreWin10.SelfTest.{Environment.ProcessId}.bin");
@@ -577,10 +770,123 @@ static class SelfTest
         log.AppendLine("info  this PC's Folders setting: " + StartPlaces.Signature() + " -> " +
                        string.Join(", ", StartPlaces.Read(_ => { }, () => { }, () => { }, () => { }).Select(p => p.Label)));
 
+        // ---- native calls: each one Windows has in an ANSI and a Unicode form is bound to the Unicode one. A declaration
+        //      without CharSet binds to the ANSI form ("SendMessageA"), which would turn text into the ANSI code page. ----
+        {
+            const System.Reflection.BindingFlags all = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public |
+                                                       System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly;
+            int declared = 0;
+            var ansiBound = new List<string>();
+            foreach (var type in typeof(App).Assembly.GetTypes())
+                foreach (var m in type.GetMethods(all))
+                {
+                    if (System.Reflection.CustomAttributeExtensions.GetCustomAttribute<System.Runtime.InteropServices.DllImportAttribute>(m) is not { } d) continue;
+                    declared++;
+                    if (d.CharSet is System.Runtime.InteropServices.CharSet.Unicode or System.Runtime.InteropServices.CharSet.Auto || d.ExactSpelling) continue;
+                    if (!System.Runtime.InteropServices.NativeLibrary.TryLoad(d.Value, typeof(App).Assembly,
+                            System.Runtime.InteropServices.DllImportSearchPath.System32, out var lib)) continue;
+                    // An ANSI declaration binds to the plain name if Windows has one, otherwise to the name with "A".
+                    var entry = d.EntryPoint ?? m.Name;
+                    if (!System.Runtime.InteropServices.NativeLibrary.TryGetExport(lib, entry, out _) &&
+                        System.Runtime.InteropServices.NativeLibrary.TryGetExport(lib, entry + "A", out _) &&
+                        System.Runtime.InteropServices.NativeLibrary.TryGetExport(lib, entry + "W", out _))
+                        ansiBound.Add(type.Name + "." + m.Name);
+                }
+            Check($"native calls: none is bound to Windows' ANSI form where a Unicode one exists ({declared} declarations){(ansiBound.Count == 0 ? "" : ": " + string.Join(", ", ansiBound))}",
+                  declared > 100 && ansiBound.Count == 0);
+        }
+
+        // ---- programs started from RestoreWin10 get the environment Windows gives the account now (last: it changes this
+        //      process's variables) ----
+        {
+            var cmp = StringComparer.OrdinalIgnoreCase;
+            var before = new Dictionary<string, string>(cmp) { ["Path"] = @"C:\a", ["Gone"] = "1", ["Same"] = "s" };
+            var after = new Dictionary<string, string>(cmp) { ["Path"] = @"C:\a;C:\b", ["Same"] = "s", ["New"] = "n" };
+            var current = new Dictionary<string, string>(cmp) { ["PATH"] = @"C:\a", ["Gone"] = "1", ["Same"] = "s", ["Mine"] = "m" };
+            var changes = EnvironmentRefresh.Changes(before, after, current);
+            Check("environment: changed and new variables are set, ones Windows no longer gives go, this process's own stay",
+                  changes.Count == 3 && changes.Contains(("Path", @"C:\a;C:\b")) && changes.Contains(("New", "n")) && changes.Contains(("Gone", null)) &&
+                  !changes.Any(c => c.Name is "Same" or "Mine"));
+            var windows = EnvironmentRefresh.Read();
+            Check($"environment: the variables Windows gives this account are read ({windows?.Count ?? 0})",
+                  windows != null && windows.ContainsKey("Path") && windows.ContainsKey("SystemRoot") && windows.ContainsKey("USERPROFILE"));
+            var oldPath = Environment.GetEnvironmentVariable("Path");
+            try
+            {
+                Environment.SetEnvironmentVariable("Path", @"C:\stale");                 // as if the PATH had been edited since the start
+                Environment.SetEnvironmentVariable("RESTOREWIN10_SELFTEST", "kept");     // a variable of this process alone
+                int changed = EnvironmentRefresh.Refresh();
+                var (code, output) = Launcher.Helper(Launcher.Sys("cmd.exe"), "/d", "/c", "set");
+                Check($"environment: once Windows announces a change, this process and the programs it starts have Windows' PATH ({changed} changed)",
+                      changed >= 1 && windows != null && Environment.GetEnvironmentVariable("Path") == windows["Path"] &&
+                      Environment.GetEnvironmentVariable("RESTOREWIN10_SELFTEST") == "kept" && code == 0 &&
+                      output.Contains("\r\nPath=" + windows["Path"] + "\r\n", StringComparison.OrdinalIgnoreCase) &&
+                      !output.Contains(@"C:\stale", StringComparison.OrdinalIgnoreCase) && output.Contains("RESTOREWIN10_SELFTEST=kept"));
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("Path", oldPath);
+                Environment.SetEnvironmentVariable("RESTOREWIN10_SELFTEST", null);
+            }
+            // The announcement as Windows delivers it to a top-level window (here a hidden one of the self-test's own): only
+            // "Environment" starts a read, and that read brings the PATH back with nothing else done.
+            var listener = new System.Windows.Window();
+            var announced = System.Runtime.InteropServices.Marshal.StringToHGlobalUni("Environment");
+            var announcedAnsi = System.Runtime.InteropServices.Marshal.StringToHGlobalAnsi("Environment");
+            var policy = System.Runtime.InteropServices.Marshal.StringToHGlobalUni("Policy");
+            var pathBefore = Environment.GetEnvironmentVariable("Path");
+            // Milliseconds until the PATH, made stale first, is Windows' again after the announcement; -1 if it never is.
+            long Followed(Action announce)
+            {
+                Environment.SetEnvironmentVariable("Path", @"C:\stale");
+                announce();
+                var waited = System.Diagnostics.Stopwatch.StartNew();
+                while (Environment.GetEnvironmentVariable("Path") == @"C:\stale" && waited.ElapsedMilliseconds < 5000) Thread.Sleep(20);
+                return windows != null && Environment.GetEnvironmentVariable("Path") == windows["Path"] ? waited.ElapsedMilliseconds : -1;
+            }
+            try
+            {
+                // Started by a program with an older environment (the installer run from a previous RestoreWin10, Task
+                // Scheduler): the PATH is Windows' again at the start, with no announcement.
+                Environment.SetEnvironmentVariable("Path", @"C:\stale");
+                var started = System.Diagnostics.Stopwatch.StartNew();
+                EnvironmentRefresh.Start(listener);
+                while (Environment.GetEnvironmentVariable("Path") == @"C:\stale" && started.ElapsedMilliseconds < 5000) Thread.Sleep(20);
+                bool startFixed = windows != null && Environment.GetEnvironmentVariable("Path") == windows["Path"];
+                long startMs = started.ElapsedMilliseconds;
+                EnvironmentRefresh.Refresh();   // one refresh at a time: this waits for the start's own to finish
+                Check($"environment: at the start, a PATH older than Windows' is brought up to date with no announcement ({(startFixed ? startMs + " ms" : "still old after 5 s")})",
+                      startFixed);
+                var hwnd = new System.Windows.Interop.WindowInteropHelper(listener).Handle;
+                Environment.SetEnvironmentVariable("Path", @"C:\stale");
+                SendMessageW(hwnd, 0x001A /* WM_SETTINGCHANGE */, 0, policy);
+                Thread.Sleep(500);
+                bool otherIgnored = Environment.GetEnvironmentVariable("Path") == @"C:\stale";
+                long unicode = Followed(() => SendMessageW(hwnd, 0x001A, 0, announced));
+                long ansi = Followed(() => SendMessageA(hwnd, 0x001A, 0, announcedAnsi));   // as a program built for ANSI sends it
+                Check($"environment: Windows' announcement reaches the window from Unicode and ANSI senders, and the PATH follows ({unicode} / {ansi} ms); other announcements read nothing",
+                      otherIgnored && unicode >= 0 && ansi >= 0);
+            }
+            finally
+            {
+                listener.Close();
+                System.Runtime.InteropServices.Marshal.FreeHGlobal(announced);
+                System.Runtime.InteropServices.Marshal.FreeHGlobal(announcedAnsi);
+                System.Runtime.InteropServices.Marshal.FreeHGlobal(policy);
+                Environment.SetEnvironmentVariable("Path", pathBefore);
+            }
+        }
+
         log.AppendLine($"{failures} failure(s)");
         Directory.CreateDirectory(Identity.DataDir);
         File.WriteAllText(Identity.DataFile("selftest.txt"), log.ToString());
         return failures;
     }
+
+    /// <summary>The Unicode form, as Windows itself sends its announcements (Win.SendMessage is bound to the ANSI form).</summary>
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    static extern nint SendMessageW(nint h, uint msg, nint w, nint l);
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SendMessageA", ExactSpelling = true)]
+    static extern nint SendMessageA(nint h, uint msg, nint w, nint l);   // deliberately ANSI: a program built for ANSI
 }
 #endif
