@@ -340,6 +340,15 @@ public partial class StartMenu : Window
         return Keyboard.IsKeyDown(Key.Space);
     }
 
+    /// <summary>Whether Ctrl is held down.</summary>
+    bool CtrlDown()
+    {
+#if DEV_BUILD
+        if (ProbeCtrlDown) return true;   // probes: the stand-in
+#endif
+        return (Keyboard.Modifiers & ModifierKeys.Control) != 0;
+    }
+
     /// <summary>Whether the left or the right mouse button is held down.</summary>
     bool ButtonDown()
     {
@@ -363,6 +372,8 @@ public partial class StartMenu : Window
     internal UIElement? ProbeHover;
     /// <summary>Probes only: stands in for Space being held down (<see cref="SpaceDown"/>; Keyboard.IsKeyDown reads the real keyboard).</summary>
     internal bool ProbeSpaceDown;
+    /// <summary>Probes only: stands in for Ctrl being held down (<see cref="CtrlDown"/>; Keyboard.Modifiers reads the real keyboard).</summary>
+    internal bool ProbeCtrlDown;
     /// <summary>Probes only: stands in for a mouse button held down (<see cref="ButtonDown"/>; Mouse reads the real mouse).</summary>
     internal bool ProbeButtonDown;
     /// <summary>Probes only: stands in for mouse input that came from a finger or a pen (<see cref="FromPen"/>).</summary>
@@ -649,6 +660,10 @@ public partial class StartMenu : Window
 
     void ShowJumpGrid()
     {
+        // The keys go to the search box, with no row highlighted, as when Start opens. (The keyboard was on the letter clicked;
+        // with the list hidden it fell to the window, and typed letters were lost, after a letter was picked as well.)
+        Search.Focus();
+        Apps.SelectedItem = null;
         JumpKeys.ItemsSource = AppList.JumpKeys(_rows);
         Apps.Visibility = Visibility.Hidden;
         JumpGrid.Visibility = Visibility.Visible;
@@ -720,7 +735,11 @@ public partial class StartMenu : Window
     {
         if (IsVisible)
         {
-            if (_screen?.Device == screen.Device) Hide(); else { Place(screen, top); OpenChanged?.Invoke(); }
+            if (_screen?.Device == screen.Device) { Hide(); return; }
+            Place(screen, top);
+            TakeKeyboard();   // the click gave it to the other taskbar's Start button: typing and Esc did nothing until a click into Start
+            Settle();
+            OpenChanged?.Invoke();
             return;
         }
         // A taskbar click deactivates (hides) us just before the toggle; don't instantly reopen.
@@ -729,11 +748,26 @@ public partial class StartMenu : Window
         Place(screen, top);
         Show();
         Place(screen, top);   // again now it is visible, in case arriving on that screen changed our DPI
-        // Opened by the Windows key, another program still owns the keyboard and Windows may refuse to hand it over;
-        // then take it the way the taskbar's buttons do, so typing goes into Start's search as in Windows 10.
-        if (!Activate()) Win.Activate(Hwnd);
+        TakeKeyboard();
         Search.Focus();
         Apps.ScrollIntoView(Apps.Items.Count > 0 ? Apps.Items[0] : null!);
+    }
+
+    /// <summary>
+    /// Opened by the Windows key, another program still owns the keyboard and Windows may refuse to hand it over; then take
+    /// it the way the taskbar's buttons do, so typing goes into Start's search as in Windows 10.
+    /// </summary>
+    void TakeKeyboard() { if (!Activate()) Win.Activate(Hwnd); }
+
+    /// <summary>
+    /// Start moved to another screen while open: the strip and its panel close, the search box has the keyboard, and with
+    /// nothing typed no row is highlighted, as when Start opens. Typed text and its results stay.
+    /// </summary>
+    void Settle()
+    {
+        SetRail(false, animate: false);
+        Search.Focus();
+        if (Search.Text.Trim().Length == 0) Apps.SelectedItem = null;
     }
 
     nint Hwnd => new System.Windows.Interop.WindowInteropHelper(this).Handle;
@@ -1794,7 +1828,7 @@ public partial class StartMenu : Window
                     result += "; " + (ProbeChosen == null ? "nothing chosen" : "an entry would have been carried out");
             }
         }
-        finally { ProbeHover = null; ProbeButtonDown = false; ProbePen = false; ProbeMenu = null; ProbeMenuClose = null; ProbeMenuOpen = false; }
+        finally { ProbeHover = null; ProbeButtonDown = false; ProbeCtrlDown = false; ProbePen = false; ProbeMenu = null; ProbeMenuClose = null; ProbeMenuOpen = false; }
         Hide();
         await Task.Delay(300);
         return (rows, count, result);
@@ -1813,6 +1847,121 @@ public partial class StartMenu : Window
         const MouseButton right = MouseButton.Right;
         switch (check)
         {
+            case "typing on a row":   // points 2 and 14: letters typed in the list go to the search box, under the open strip too
+                foreach (var (name, open) in new (string, Action?)[]
+                         { ("nothing open", null), ("the list itself focused", () => Apps.Focus()), ("the strip held open", ToggleRail), ("the Power panel open", ShowPowerPanel) })
+                {
+                    if (!await ProbeOpenFocusedAsync() || !await ProbeDownAsync()) return ("not a result: Down did not reach a row", 0);
+                    open?.Invoke();
+                    await ProbeIdle();
+                    if (Keyboard.FocusedElement is not (ListBoxItem or ListBox)) return ("not a result: the focus left the list", 0);
+                    steps.Add($"{name}: typing \"e\": {await ProbeTypedAsync("e", rows)}; Enter: {await ProbeEnterInSearchAsync()}");
+                }
+                // A space, then a letter, typed on a row of the results (a right-click and Esc leave the keyboard on one).
+                Search.Text = "e";
+                await ProbeIdle();
+                if (ProbeRow(0) is not { } result) return ("not a result: no row in the results", 0);
+                result.Focus();
+                await ProbeIdle();
+                steps.Add($"on a result: Space: {await ProbeKeyHereAsync(Key.Space)}, the focus on {ProbeAt(rows)}, which reads \"{Search.Text}\"");
+                break;
+
+            case "typing with the A-Z grid":   // opened by a click on a letter: typing searches, with the grid open and after a letter is picked
+                foreach (bool pick in new[] { false, true })
+                {
+                    if (!await ProbeOpenFocusedAsync()) return ("not a result: the menu has no keyboard focus", 0);
+                    if (_rows.FirstOrDefault(r => r.IsInteractive && r.IsHeader) is not { } title) return ("not a result: no letter in the list", 0);
+                    FocusRow(title);   // as the click leaves it
+                    await ProbeIdle();
+                    if (Keyboard.FocusedElement is not ListBoxItem) return ("not a result: the letter did not take the focus", 0);
+                    ShowJumpGrid();
+                    await ProbeIdle();
+                    if (pick) { OnJumpKey(new Button { Tag = title.Key }, new RoutedEventArgs()); await ProbeIdle(); }
+                    steps.Add($"{(pick ? "a letter picked" : "the grid open")}: the list {(Apps.IsVisible ? "shown" : "hidden")}, {ProbeHighlight()}, Enter: {await ProbeEnterInSearchAsync()}; " +
+                              $"typing \"e\": {await ProbeTypedAsync("e", rows)}, the list {(Apps.IsVisible ? "shown" : "hidden")}; Enter: {await ProbeEnterInSearchAsync()}");
+                }
+                break;
+
+            case "a held Enter":   // point 8: only the press acts, not the repeats
+                Search.Text = "e";
+                await ProbeIdle();
+                steps.Add($"in the search box, \"e\" typed: held: {await ProbeKeyHereAsync(Key.Enter, held: true)}; pressed: {await ProbeKeyHereAsync(Key.Enter)}");
+                if (!await ProbeOpenFocusedAsync() || !await ProbeDownAsync()) return ("not a result: Down did not reach a row", 0);
+                steps.Add($"on {F}: held: {await ProbeKeyHereAsync(Key.Enter, held: true)}; pressed: {await ProbeKeyHereAsync(Key.Enter)}");
+                if (ProbeFind<TextBox>(TilesArea) is not { } held) return ("not a result: no group name box", 0);
+                held.Focus();
+                steps.Add($"in a name box: held: {await ProbeKeyHereAsync(Key.Enter, held: true)}, the focus on {ProbeAt(rows)}; " +
+                          $"pressed: {await ProbeKeyHereAsync(Key.Enter)}, the focus on {ProbeAt(rows)}");
+                break;
+
+            case "a held Enter, as Windows sends it":   // point 8: by the messages' own mark, which WPF's IsRepeat does not follow
+            {
+                // Key messages posted to this off-screen window of the development copy only (nothing is started: ProbeNoLaunch).
+                const int keyDown = 0x0100, keyUp = 0x0101, shift = 0x10, enter = 0x0D;
+                async Task<string> Send(params (int Msg, int Key, long L)[] keys)
+                {
+                    ProbeStarted = null;
+                    foreach (var k in keys) Win.PostMessage(Hwnd, (uint)k.Msg, (nint)k.Key, (nint)k.L);
+                    await Task.Delay(120);
+                    await ProbeIdle();
+                    return ProbeStarted == null ? "nothing started" : "an app would have started";
+                }
+                const long down = 0x001C0001, again = 0x401C0001, up = 0xC01C0001, sDown = 0x002A0001, sUp = 0xC02A0001;
+                Search.Text = "e";
+                await ProbeIdle();
+                if (Keyboard.FocusedElement != Search) return ("not a result: the search box has no keyboard focus", 0);
+                steps.Add($"another key let go, then Enter's repeat: {await Send((keyDown, shift, sDown), (keyUp, shift, sUp), (keyDown, enter, again))}");
+                steps.Add($"Enter pressed: {await Send((keyDown, enter, down))}");
+                steps.Add($"its release never seen, Enter pressed again: {await Send((keyDown, enter, down))}");
+                steps.Add($"its repeat: {await Send((keyDown, enter, again))}");
+                await Send((keyUp, enter, up));
+                break;
+            }
+
+            case "Ctrl with the keys":   // point 16: Ctrl+Up and Ctrl+Down move the highlight too; Enter never starts a row other than the focused one
+            {
+                // The arrow as Start's window sees it first (its PreviewKeyDown only): whether Start took it, and where it led.
+                async Task<string> Arrow(Key k)
+                {
+                    if (Keyboard.FocusedElement is not ListBoxItem at) return "not raised";
+                    var preview = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(at), 0, k) { RoutedEvent = Keyboard.PreviewKeyDownEvent };
+                    at.RaiseEvent(preview);
+                    await ProbeIdle();
+                    return $"{Taken(preview.Handled)}, the focus on {ProbeAt(rows)}, {ProbeHighlight()}";
+                }
+                int n = rows.FindIndex(f + 1, r => r.IsInteractive);
+                if (!await ProbeDownAsync()) return ("not a result: Down did not reach a row", 0);
+                steps.Add($"Down alone: {await Arrow(Key.Down)}");
+                ProbeCtrlDown = true;
+                steps.Add($"Ctrl+Down: {await Arrow(Key.Down)}");
+                steps.Add($"Ctrl+Up: {await Arrow(Key.Up)}");
+                ProbeCtrlDown = false;
+                if (ProbeRow(g) is not { } other) return ("not a result: the next app's row was not made", 0);
+                other.Focus();
+                Apps.SelectedItem = rows[f];   // as Ctrl with Home, Page Up or Page Down leaves it: the focus on one row, the highlight on another
+                await ProbeIdle();
+                steps.Add($"the focus on {ProbeAt(rows)}, {ProbeHighlight()}: Enter: {await ProbeKeyHereAsync(Key.Enter)}, {ProbeHighlight()}; Enter: {await ProbeKeyHereAsync(Key.Enter)}");
+                return (string.Join("; ", steps), n + 1);
+            }
+
+            case "Start moved to another screen":   // point 12: what Toggle does after placing Start there (the probe places nothing)
+                if (!await ProbeDownAsync()) return ("not a result: Down did not reach a row", 0);
+                await ProbeNavigateAsync(Key.Tab, back: true);
+                if (!await ProbeEnterOnAsync(_powerButton!)) return ("not a result: Enter not sent to Power", 0);
+                await ProbeNavigateAsync(Key.Up);
+                steps.Add($"{ProbeState()}, the focus on {ProbeAt(rows, widths: false)}, {ProbeHighlight()}");
+                Settle();
+                await ProbeIdle();
+                steps.Add($"moved: {ProbeState()}, the focus on {ProbeAt(rows)}, {ProbeHighlight()}; Enter: {await ProbeEnterInSearchAsync()}");
+                Search.Text = "e";
+                await ProbeIdle();
+                ToggleRail();
+                steps.Add($"\"e\" typed, {ProbeState()}");
+                Settle();
+                await ProbeIdle();
+                steps.Add($"moved: {ProbeState()}, the search box reads \"{Search.Text}\", {ProbeHighlight()}; Enter: {await ProbeEnterInSearchAsync()}");
+                break;
+
             case "a press begun elsewhere":   // point 11: a release on a row acts only after a press on that same row, for either button
                 foreach (var (b, a) in new[] { (MouseButton.Left, ""), (right, "right ") })
                 {
@@ -2263,25 +2412,45 @@ public partial class StartMenu : Window
     }
 
     /// <summary>
-    /// A character typed while a strip button or a panel's entry has the keyboard focus goes into the search box, which takes
-    /// the focus: the rest of the typing goes there too, its spaces included. As with any typing there, an open panel closes,
-    /// and the next character closes the strip (OnSearchChanged). (The letters vanished, and the next space pressed the
-    /// button: on an entry, it carried it out.)
+    /// A character typed while a strip button, a panel's entry or the app list has the keyboard focus goes into the search box,
+    /// which takes the focus: the rest of the typing goes there too, its spaces included. As with any typing there, an open
+    /// panel closes, and the next character closes the strip (OnSearchChanged). (On the strip the letters vanished, and the
+    /// next space pressed the button: on an entry, it carried it out. On a row, reached with Down, the list's own type-ahead
+    /// took them, so typing a name and Enter started the highlighted app instead.)
     /// </summary>
     void OnTextInput(object s, TextCompositionEventArgs e)
     {
-        if (!IsRailButton(e.OriginalSource) || string.IsNullOrWhiteSpace(e.Text) || e.Text.Any(char.IsControl)) return;
-        Search.Focus();                 // first: an entry with the focus is about to go
-        Search.SelectedText = e.Text;   // at the caret, over any selection, as typing does
-        Search.Select(Search.SelectionStart + Search.SelectionLength, 0);
+        bool list = e.OriginalSource != Search && FromSearchOrList(e.OriginalSource);
+        if (!(list || IsRailButton(e.OriginalSource)) || string.IsNullOrWhiteSpace(e.Text) || e.Text.Any(char.IsControl)) return;
+        TypeInSearch(e.Text);
         e.Handled = true;
+    }
+
+    void TypeInSearch(string text)
+    {
+        Search.Focus();               // first: an entry with the focus is about to go
+        Search.SelectedText = text;   // at the caret, over any selection, as typing does
+        Search.Select(Search.SelectionStart + Search.SelectionLength, 0);
+    }
+
+    /// <summary>
+    /// Whether a key press is a held key's repeat, as Windows marks it in the key's message (bit 30: the key was down already).
+    /// WPF's IsRepeat only compares with the last key it saw go down: another key let go meanwhile made a held Enter look
+    /// freshly pressed, and an Enter let go in another program (the one it had started) made the next press look held.
+    /// </summary>
+    static bool Held(KeyEventArgs e)
+    {
+        var m = System.Windows.Interop.ComponentDispatcher.CurrentKeyboardMessage;
+        return m.message is 0x0100 or 0x0104 /* WM_KEYDOWN, WM_SYSKEYDOWN */ && (int)m.wParam == KeyInterop.VirtualKeyFromKey(e.Key)
+            ? ((long)m.lParam & 0x40000000) != 0 : e.IsRepeat;
     }
 
     void OnKey(object s, KeyEventArgs e)
     {
         if (e.OriginalSource is TextBox tb && tb != Search && e.Key == Key.Enter)   // finish renaming a group
         {
-            Keyboard.ClearFocus(); Search.Focus(); e.Handled = true; return;
+            if (!Held(e)) { Keyboard.ClearFocus(); Search.Focus(); }   // not by a held Enter's repeats (below)
+            e.Handled = true; return;
         }
         switch (e.Key)
         {
@@ -2302,9 +2471,12 @@ public partial class StartMenu : Window
             // Up from Power to the highlighted row under the strip.)
             case Key.Up or Key.Down when InPanel(e.OriginalSource): MoveInPanel(e.OriginalSource, e.Key == Key.Down ? 1 : -1); e.Handled = true; break;
             case Key.Left or Key.Right or Key.Tab when InPanel(e.OriginalSource): e.Handled = true; break;
-            // A held Space or Enter presses a strip button or entry once: its repeats are taken. (WPF's button has no repeat
-            // check, so a held Enter opened and closed Power's panel over and over.)
-            case Key.Space or Key.Enter when e.IsRepeat && IsRailButton(e.OriginalSource): e.Handled = true; break;
+            // A held Enter acts once: its repeats do nothing more in Start. (When its first press chose a menu's entry or
+            // ended a renaming, the keyboard came back to the list or the search box, and the repeats started the highlighted
+            // app or the best match.)
+            case Key.Enter when Held(e): e.Handled = true; break;
+            // A held Space presses a strip button or entry once too. (WPF's button has no repeat check.)
+            case Key.Space when e.IsRepeat && IsRailButton(e.OriginalSource): e.Handled = true; break;
             // Space on an entry while the pointer rests on another entry or strip button, which shows the hover tint as a choice
             // would: taken, so Space never carries out an entry other than the one that looks chosen. (A click acts on the
             // entry under the pointer, as before.)
@@ -2321,6 +2493,9 @@ public partial class StartMenu : Window
             case Key.Enter when _railExpanded && FromSearchOrList(e.OriginalSource): e.Handled = true; break;
             // Likewise while the A-Z grid covers the list: Enter in the search box acts on nothing, as nothing of the list shows.
             case Key.Enter when !Apps.IsVisible && FromSearchOrList(e.OriginalSource): e.Handled = true; break;
+            // Enter on a row other than the highlighted one, which may be out of view, only highlights it. (With Ctrl held, the
+            // list's Home, Page Up and Page Down move the keyboard focus and the list, but not the highlight.)
+            case Key.Enter when e.OriginalSource is ListBoxItem { DataContext: Row on } && on != Apps.SelectedItem: FocusRow(on); e.Handled = true; break;
             // Otherwise Enter acts on what is highlighted (starts the app, or opens or closes the folder; with nothing
             // highlighted, starts the best match) only from the search box or the list. On a button of the strip it is the
             // button's own key, as in Windows 10: Power opens its panel, the hamburger the strip, a folder or Settings opens.
@@ -2341,6 +2516,14 @@ public partial class StartMenu : Window
                 FocusRow(round);
                 if (e.Key == Key.Down) FindScroller(Apps)?.ScrollToTop();   // the whole top in view, its title too, as Home shows it
                 e.Handled = true; break;
+            // A space typed on a row of the search's results goes on with the search, as letters do (OnTextInput); the list took it,
+            // and "visual studio" became "visualstudio". With nothing typed it only highlights the row, as before.
+            case Key.Space when Search.Text.Trim().Length > 0 && !CtrlDown() && e.OriginalSource != Search && FromSearchOrList(e.OriginalSource):
+                TypeInSearch(" "); e.Handled = true; break;
+            // With Ctrl held, the arrows in the list move as they do alone. (The list's own moved the keyboard focus without the
+            // highlight, and scrolled it out of view; Enter then started it unseen.)
+            case Key.Down or Key.Up when CtrlDown() && NextInList(e.OriginalSource, e.Key == Key.Down ? 1 : -1) is { } next:
+                FocusRow(next); e.Handled = true; break;
             // End in the list: the last row that takes the highlight, wholly in view, as the wrap up shows it. (The list's own End
             // took its row from where the list said its bottom was. Once the list had been scrolled to its bottom and back, End
             // from the top stopped one row short, the last row cut off and the one above it highlighted, until a second End;
@@ -2366,6 +2549,14 @@ public partial class StartMenu : Window
         if (from is not DependencyObject d || RowAt(d) is not { } row) return null;
         Row? first = _rows.FirstOrDefault(r => r.IsInteractive), last = _rows.LastOrDefault(r => r.IsInteractive);
         return by > 0 ? (row == last ? first : null) : (row == first ? last : null);
+    }
+
+    /// <summary>The next row (<paramref name="by"/> 1) or the one before (-1) that takes the highlight, from the row <paramref name="from"/> is on; null at the list's end or outside it.</summary>
+    Row? NextInList(object from, int by)
+    {
+        if (from is not DependencyObject d || RowAt(d) is not { } row) return null;
+        for (int i = _rows.IndexOf(row) + by; i >= 0 && i < _rows.Count; i += by) if (_rows[i].IsInteractive) return _rows[i];
+        return null;
     }
 
     /// <summary>Search results: moves the highlight <paramref name="by"/> rows, by the rule both search boxes share.</summary>

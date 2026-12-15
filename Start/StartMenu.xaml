@@ -385,7 +385,8 @@
     <!-- App list + search (blurred while the left strip is open over it, as in Windows 10) -->
     <Grid x:Name="ListColumn" Grid.Column="1">
       <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-      <ListBox x:Name="Apps" Background="Transparent" BorderThickness="0" Margin="0,4,0,0"
+      <!-- No type-ahead of the list's own: letters typed on a row go to the search box (OnTextInput) -->
+      <ListBox x:Name="Apps" Background="Transparent" BorderThickness="0" Margin="0,4,0,0" IsTextSearchEnabled="False"
                ItemTemplate="{StaticResource RowTemplate}" ItemContainerStyle="{StaticResource RowItem}"
                ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling"

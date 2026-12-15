@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.1.1 (2026-12-15)
+
+### Start menu
+
+* Letters typed while a row of the app list had the keyboard focus (after Down, for example) jumped to a matching app in
+  the list instead of searching, and Enter then started the app highlighted there. Typing now goes to the search box from
+  the list too, and closes the left strip if it is open.
+* Holding Enter could start an app nobody chose: after the first press chose an entry of a right-click menu or ended the
+  renaming of a tile group, the repeats started the highlighted app or the best match. A held Enter now acts once.
+* Ctrl with Up or Down in the app list scrolled the list and left the highlight behind, so Enter could start an app out of
+  view. The highlight now moves with Ctrl+Up and Ctrl+Down, and Enter on a row other than the highlighted one only
+  highlights it.
+* Moving the open Start menu to another screen, with the Start button there, left the left strip and an open Power or
+  account panel open. They now close, and the keys are as when Start opens.
+* Letters typed after a click on a letter heading of the app list, with the grid of letters open or after a letter was
+  picked, were lost. They now go to the search box.
+
 ## 2.1.0 (2026-12-14)
 
 ### Search

@@ -245,6 +245,33 @@ static class SearchProbe
             $"a {a}press and a {a}release on row {f}: {acts}";
         var list = new (string Name, Func<int, int, int, string> Expected)[]
         {
+            ("typing on a row",
+             (_, _, _) => "nothing open: typing \"e\": nothing open, the focus on the search box, which reads \"e\"; Enter: would start row 1; " +
+                          "the list itself focused: typing \"e\": nothing open, the focus on the search box, which reads \"e\"; Enter: would start row 1; " +
+                          "the strip held open: typing \"e\": nothing open, the focus on the search box, which reads \"e\"; Enter: would start row 1; " +
+                          "the Power panel open: typing \"e\": the strip open, the focus on the search box, which reads \"e\"; Enter: nothing started; " +
+                          "on a result: Space: Start took it and did nothing, the focus on the search box, which reads \"e \"" + chosen0),
+            ("a held Enter, as Windows sends it",
+             (_, _, _) => "another key let go, then Enter's repeat: nothing started; Enter pressed: an app would have started; " +
+                          "its release never seen, Enter pressed again: an app would have started; its repeat: nothing started" + chosen0),
+            ("typing with the A-Z grid",
+             (_, _, _) => string.Join("; ", new[] { "the grid open: the list hidden", "a letter picked: the list shown" }.Select(w =>
+                              w + ", no row highlighted, Enter: nothing started; typing \"e\": nothing open, the focus on the search box, which reads \"e\", " +
+                              "the list shown; Enter: would start row 1")) + chosen0),
+            ("a held Enter",
+             (f, _, _) => "in the search box, \"e\" typed: held: Start took it and did nothing; pressed: Start took it and an app would have started; " +
+                          $"on row {f}: held: Start took it and did nothing; pressed: Start took it and an app would have started; " +
+                          "in a name box: held: Start took it and did nothing, the focus on a group's name box; " +
+                          "pressed: Start took it and did nothing, the focus on the search box" + chosen0),
+            ("Ctrl with the keys",
+             (f, g, n) => $"Down alone: not taken, the focus on row {f}, row {f} highlighted; " +
+                          $"Ctrl+Down: taken, the focus on row {n}, row {n} highlighted; Ctrl+Up: taken, the focus on row {f}, row {f} highlighted; " +
+                          $"the focus on row {g}, row {f} highlighted: Enter: Start took it and did nothing, row {g} highlighted; " +
+                          "Enter: Start took it and an app would have started" + chosen0),
+            ("Start moved to another screen",
+             (f, _, _) => $"the Power panel open, the focus on the last entry, framed, row {f} highlighted; " +
+                          "moved: nothing open, the focus on the search box, no row highlighted; Enter: nothing started; " +
+                          "\"e\" typed, the strip open; moved: nothing open, the search box reads \"e\", row 1 highlighted; Enter: would start row 1" + chosen0),
             ("a press begun elsewhere",
              (f, g, _) => Elsewhere(f, g, "", "nothing started", $"would start row {f}", leaves: false) + "; " +
                           Elsewhere(f, g, "right ", "nothing started, no menu", "nothing started, a menu would have opened", leaves: true) + chosen0),
