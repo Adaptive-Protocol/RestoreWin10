@@ -13,8 +13,10 @@ namespace RestoreWin10;
 /// "Environment", sent by the Environment Variables window, setx and installers), the variables Windows gives this account
 /// are built again (CreateEnvironmentBlock, for this user, without RestoreWin10's own) and copied into this process.
 /// Variables Windows never gave (this process's own) are left alone. Nothing is written anywhere else.</para>
-/// <para>The .NET runtime ignores the variables that could load code into RestoreWin10 or its helper (DOTNET_ROOT,
-/// DOTNET_STARTUP_HOOKS: see the project file), so a changed environment cannot.</para>
+/// <para>.NET reads the variables that can load code into a program (startup hooks, profiler, garbage collector) when the
+/// program starts, so a changed environment cannot load anything into this process. It can into the helper and into programs
+/// started later: startup hooks and DOTNET_ROOT are ignored there, the others are not (see the project file). Whoever can
+/// set them already runs programs as this user.</para>
 /// </summary>
 static class EnvironmentRefresh
 {

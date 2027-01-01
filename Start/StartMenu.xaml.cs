@@ -476,8 +476,9 @@ public partial class StartMenu : Window
     {
         // Desktop apps first (fast), so the menu is usable at once; Store apps are merged in when their
         // slower enumeration finishes.
-        _all = await Task.Run(AppEntry.ScanShortcuts);
-        LoadTiles(final: false);
+        try { _all = await Task.Run(AppEntry.ScanShortcuts); _shortcutsRead = true; }
+        catch (Exception ex) { CrashLog.Write("reading the Start Menu folders", ex); }   // go on with what there is
+        LoadTiles();
         ShowList(Search.Text.Trim());
 
         var shortcuts = _all;
@@ -486,7 +487,8 @@ public partial class StartMenu : Window
         _all = AppEntry.Merge(_all, store);
         await targets;
 
-        if (!_state.Seeded)
+        // (Without the shortcuts neither of these: apps missing from the list would be forgotten, then all count as new.)
+        if (_shortcutsRead && !_state.Seeded)
         {
             // First run: pin a few familiar apps so the tile area isn't empty.
             string[] seed = { "Microsoft Edge", "Notepad", "Paint", "Calculator", "Snipping Tool", "Task Manager", "Command Prompt", "Windows PowerShell" };
@@ -496,8 +498,9 @@ public partial class StartMenu : Window
             _state.Seeded = true; _state.Save();
         }
 
-        if (AppList.NoteFirstSeen(_state.FirstSeen, _all, DateTime.Now, CreatedAt)) _state.Save();
-        LoadTiles(final: true);
+        if (_shortcutsRead && AppList.NoteFirstSeen(_state.FirstSeen, _all, DateTime.Now, CreatedAt)) _state.Save();
+        AppEntry.RetryMissingStoreIcons();
+        LoadTiles();
         ShowList(Search.Text.Trim());
         MemoryTrim.Schedule(3000);   // startup is over: drop what the scans needed
 
@@ -521,9 +524,9 @@ public partial class StartMenu : Window
         _refreshing = true;
         try
         {
-            var old = _all;
+            var old = _pendingApps ?? _all;   // the newest list, also while it waits for Start to close
             var desktop = old.Where(a => !a.IsStore).ToList();
-            if (shortcuts)
+            if (shortcuts || !_shortcutsRead)
             {
                 desktop = await Task.Run(AppEntry.ScanShortcuts);
                 var known = old.Where(a => a.Target != null).GroupBy(a => a.Path, StringComparer.OrdinalIgnoreCase)
@@ -533,6 +536,7 @@ public partial class StartMenu : Window
                 await Task.Run(() => AppEntry.ResolveTargets(fresh));   // only the new ones still need it
             }
             var storeApps = store ? await Task.Run(AppEntry.ScanStoreApps) : old.Where(a => a.IsStore).ToList();
+            _shortcutsRead = true;   // only now: the list that has them takes its place in the same step
             ApplyApps(AppEntry.Merge(desktop, storeApps));
         }
         catch (Exception ex) { CrashLog.Write("refreshing the app list", ex); }
@@ -550,18 +554,21 @@ public partial class StartMenu : Window
     {
         if (IsVisible || _drag) { _pendingApps = apps; return; }
         _all = apps;
-        if (AppList.NoteFirstSeen(_state.FirstSeen, _all, DateTime.Now, CreatedAt)) _state.Save();
-        LoadTiles(final: true);   // tiles of programs that were removed go
+        if (_shortcutsRead && AppList.NoteFirstSeen(_state.FirstSeen, _all, DateTime.Now, CreatedAt)) _state.Save();
+        LoadTiles();   // tiles of programs that were removed go
         ShowList("");
     }
 
+    bool _shortcutsRead;   // the Start Menu folders have been read: the list is not missing the programs in them
+    bool _tilesLoaded;   // the tiles shown are the saved ones: until then nothing may save them (SaveTiles)
+
     /// <summary>
-    /// Builds the tile groups from the saved state. Before the Store scan has finished (<paramref name="final"/>
-    /// false) Store tiles whose app is not known yet are left out rather than shown with a placeholder name.
+    /// Builds the tile groups from the saved state. A Store tile whose app is not known (yet: the Store scan has not
+    /// finished) is shown with a stand-in name. It must never be left out: what is shown is what the next change saves.
     /// </summary>
-    void LoadTiles(bool final)
+    void LoadTiles()
     {
-        if (_drag) return;   // never rebuild the tiles under the user's cursor
+        if (_drag) { _pendingApps = _all; return; }   // never rebuild the tiles under the user's cursor: once Start closes
 
         if (_state.Groups.Count == 0 && _state.Tiles.Count > 0)   // migrate the old single-list format
         {
@@ -576,7 +583,6 @@ public partial class StartMenu : Window
             var app = _all.FirstOrDefault(a => a.Path.Equals(t.Path, StringComparison.OrdinalIgnoreCase));
             if (app == null)
             {
-                if (store && !final) return null;
                 app = store ? new AppEntry { Name = AppEntry.StoreDisplayName(t.Path), Path = t.Path } : AppEntry.ForFile(t.Path);
             }
             return new Tile { App = app, Size = t.Size };
@@ -599,24 +605,80 @@ public partial class StartMenu : Window
             }
             if (g.Tiles.Count > 0) _groups.Add(g);
         }
+        _tilesLoaded = true;
         EmptyTiles.Visibility = _groups.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     void SaveTiles()
     {
+        if (!_tilesLoaded) return;   // the saved tiles are not shown yet: saving now would replace them all
 #if DEV_BUILD
         ProbeTileSaves++;
         if (ProbeNoLaunch) return;   // probes: the development copy's tiles are never rewritten (a check gives a group's name box the focus)
 #endif
-        static State.TileRef Ref(Tile t) => t.IsFolder
-            ? new State.TileRef("", t.Size, t.Folder!.Tiles.Select(c => new State.TileRef(c.App.Path, c.Size)).ToList(), t.Folder.Name)
-            : new State.TileRef(t.App.Path, t.Size);
-        _state.Groups = _groups.Where(g => g.Tiles.Count > 0)
-            .Select(g => new State.GroupRef(g.Name, g.Tiles.Select(Ref).ToList())).ToList();
+        _state.Groups = ShownTiles();
         _state.Tiles.Clear();
         EmptyTiles.Visibility = _groups.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         _state.Save();
     }
+
+    /// <summary>The settings were read again (<see cref="State.ReadAgain"/>): their tiles and counts are shown.</summary>
+    public void SettingsReadAgain()
+    {
+        if (_watcher != null) { ApplyApps(_all); return; }
+        LoadTiles();   // the apps are still being read: PreloadAsync goes on with these settings when it has them all
+        ShowList(Search.Text.Trim());
+    }
+
+    /// <summary>The tiles as they are shown, in the form they are saved in.</summary>
+    List<State.GroupRef> ShownTiles()
+    {
+        static State.TileRef Ref(Tile t) => t.IsFolder
+            ? new State.TileRef("", t.Size, t.Folder!.Tiles.Select(c => new State.TileRef(c.App.Path, c.Size)).ToList(), t.Folder.Name)
+            : new State.TileRef(t.App.Path, t.Size);
+        return _groups.Where(g => g.Tiles.Count > 0)
+            .Select(g => new State.GroupRef(g.Name, g.Tiles.Select(Ref).ToList())).ToList();
+    }
+
+#if DEV_BUILD
+    /// <summary>Check: these saved tiles as they would be saved again before the Store scan has finished (no app known),
+    /// and whether a save before any tiles were loaded is held back. The real tiles are put back.</summary>
+    internal (List<State.GroupRef> Tiles, bool EarlySaveHeld) ProbeTilesBeforeScan(List<State.GroupRef> saved)
+    {
+        var (groups, all) = (_state.Groups, _all);
+        try
+        {
+            _state.Groups = saved; _all = new();
+            LoadTiles();
+            var shown = ShownTiles();
+            int saves = ProbeTileSaves;
+            _tilesLoaded = false;
+            SaveTiles();
+            return (shown, ProbeTileSaves == saves);
+        }
+        finally { _state.Groups = groups; _all = all; LoadTiles(); }
+    }
+
+    /// <summary>Check: an app list without the Start Menu's programs (their folders could not be read) forgets none of them
+    /// for "Recently added", and one with them does forget what is gone. Everything is put back.</summary>
+    internal (bool Kept, bool Forgotten) ProbeUnreadShortcuts()
+    {
+        var (seen, all, read, pending) = (_state.FirstSeen, _all, _shortcutsRead, _pendingApps);
+        const string Program = @"C:\RestoreWin10.Check\a program.lnk";
+        try
+        {
+            _state.FirstSeen = new(StringComparer.OrdinalIgnoreCase) { [Program] = DateTime.MinValue };
+            _shortcutsRead = false;
+            ApplyApps(new());
+            bool kept = _state.FirstSeen.ContainsKey(Program);
+            _state.FirstSeen = new(StringComparer.OrdinalIgnoreCase) { [Program] = DateTime.MinValue };
+            _shortcutsRead = true;
+            ApplyApps(all);
+            return (kept, !_state.FirstSeen.ContainsKey(Program));
+        }
+        finally { (_state.FirstSeen, _all, _shortcutsRead, _pendingApps) = (seen, all, read, pending); _state.Save(); LoadTiles(); ShowList(""); }
+    }
+#endif
 
     /// <summary>
     /// The full list (Recently added, Most used, A–Z with folders) or, with search text, the matching apps: never
@@ -2620,10 +2682,10 @@ public partial class StartMenu : Window
         {
             _state.Usage[a.Path] = _state.Usage.GetValueOrDefault(a.Path) + 1;
             AppList.NoteLaunched(_state.FirstSeen, a.Path, DateTime.Now);   // started: it leaves "Recently added"
-            _state.Save();
         }
         Hide();
         a.Launch();
+        if (!a.IsControlPanel) _state.Save();   // last: a save waits for the disk, and the program should not
     }
 
     void LaunchSelected()

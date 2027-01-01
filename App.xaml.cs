@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
@@ -23,7 +24,13 @@ public partial class App : Application
         // A fault in one handler must not take the whole shell down, and a fatal one must not leave the
         // Windows taskbar hidden. Both are written to %APPDATA%\RestoreWin10\crash.log.
         DispatcherUnhandledException += (_, ex) => { CrashLog.Write("UI thread", ex.Exception); ex.Handled = true; };
-        AppDomain.CurrentDomain.UnhandledException += (_, ex) => { CrashLog.Write("fatal", ex.ExceptionObject as Exception); RunRecord.End(); _taskbar?.EmergencyRestore(); };
+        AppDomain.CurrentDomain.UnhandledException += (_, ex) =>
+        {
+            // The run record goes only once crash.log has the crash. Left there, it makes the next start ask Windows' own log
+            // (RecentCrashes): a crash that is in neither would not count towards the limit below.
+            if (CrashLog.Write("fatal", ex.ExceptionObject as Exception)) RunRecord.End();
+            _taskbar?.EmergencyRestore();
+        };
         SessionEnding += (_, _) => RunRecord.End();   // signing out or shutting down is a normal end
 
 #if DEV_BUILD
@@ -69,13 +76,15 @@ public partial class App : Application
 
         // The sign-in task starts RestoreWin10 again after a crash. Three crashes within ten minutes: give the Windows taskbar
         // back and stay off until the next sign-in (or a start by hand), rather than crash over and over.
-        if (e.Args.Contains("--replace") && !Identity.Dev && CrashLog.RecentFatal(TimeSpan.FromMinutes(10)) >= 3)
+        if (e.Args.Contains("--replace") && !Identity.Dev && RecentCrashes.Count(TimeSpan.FromMinutes(10)) >= 3)
         {
             CrashLog.Note("RestoreWin10 crashed three times within ten minutes; the Windows taskbar is back and it was not started again.");
-            TaskbarRecovery.RecoverAfterCrash();
+            TaskbarRecovery.GiveBack();
+            RunRecord.Clear();   // or the revive task would start it again in two minutes
             Shutdown(1);
             return;
         }
+        AppRestart.CloseLast();   // when Windows signs out or shuts down (a cancelled one must not cost the shell)
         // Says in crash.log when the last run was ended without a trace (from outside), and keeps this run's record.
         RunRecord.Begin();
 
@@ -182,8 +191,25 @@ public partial class App : Application
             _taskbar.DisplaysChanged += () => { _screensSettle.Stop(); _screensSettle.Start(); };
             SyncBars();
         }
+
+        // Another program held state.json at the start: its settings are taken over as soon as it can be read.
+        if (State.Shared.KeepFile)
+        {
+            _settingsLocked = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+            _settingsLocked.Tick += (_, _) =>
+            {
+                // Never under the user's hands: not while Start is open or something is being dragged.
+                if (_menu.IsVisible || System.Windows.Input.Mouse.LeftButton == System.Windows.Input.MouseButtonState.Pressed || !State.Shared.ReadAgain()) return;
+                _settingsLocked.Stop();
+                State.Shared.Save();
+                _menu.SettingsReadAgain();
+                _taskbar?.SettingsReadAgain();
+            };
+            _settingsLocked.Start();
+        }
     }
 
+    DispatcherTimer? _settingsLocked;
     bool _replace;
     readonly List<Taskbar> _secondary = new();
     DispatcherTimer? _screensSettle;
@@ -250,9 +276,13 @@ static class RunRecord
         {
             // Written by this account's own programs, so read as untrusted text: small, and only our exact format counts.
             var file = Identity.DataFile(FileName);
-            if (System.IO.File.Exists(file) && new System.IO.FileInfo(file).Length <= 512 &&
-                Describe(System.IO.File.ReadAllText(file), WindowsStarted) is { } note)
-                CrashLog.Note(note);
+            if (System.IO.File.Exists(file) && new System.IO.FileInfo(file).Length <= 512)
+            {
+                var record = System.IO.File.ReadAllText(file);
+                bool crashed = TryParse(record, out _, out _, out var seen) && seen >= WindowsStarted &&
+                               RecentCrashes.InWindowsLog(DateTime.Now - seen) > 0;
+                if (Describe(record, WindowsStarted, crashed) is { } note) CrashLog.Note(note);
+            }
         }
         catch { }
         _started = DateTime.Now.ToString(Format, System.Globalization.CultureInfo.InvariantCulture);
@@ -269,6 +299,22 @@ static class RunRecord
             _beat?.Dispose();
             try { System.IO.File.Delete(Identity.DataFile(FileName)); } catch { }
         }
+    }
+
+    /// <summary>The last run did not end normally, or a copy is running: its record is there.</summary>
+    public static bool Exists => System.IO.File.Exists(Identity.DataFile(FileName));
+
+    /// <summary>Removes the record whichever copy wrote it, because RestoreWin10 is to stay closed: with the record there, the
+    /// revive task would start it again. True when there was one.</summary>
+    public static bool Clear()
+    {
+        try
+        {
+            if (!Exists) return false;
+            System.IO.File.Delete(Identity.DataFile(FileName));
+            return true;
+        }
+        catch (Exception ex) { CrashLog.Write("removing running.txt", ex); return false; }
     }
 
     static void Beat()
@@ -308,6 +354,7 @@ static class RunRecord
             var file = Identity.DataFile(FileName);
             if (!System.IO.File.Exists(file) || new System.IO.FileInfo(file).Length > 512) return false;
             var record = System.IO.File.ReadAllText(file);
+            if (IsRunning(record, Environment.ProcessId)) return false;
             var log = Identity.DataFile("crash.log");
             int recent = System.IO.File.Exists(log) ? CrashLog.CountForcedEnds(System.IO.File.ReadLines(log), DateTime.Now, CapWindow) : 0;
             var verdict = Decide(record, WindowsStarted, DateTime.Now, recent);
@@ -316,12 +363,20 @@ static class RunRecord
                 if (Describe(record, WindowsStarted) is { } note) CrashLog.Note(note);
                 CrashLog.Note($"RestoreWin10 was ended from outside {ReviveCap} times within {CapWindow.TotalMinutes:0} minutes, so it was not " +
                               "started again. Start it from Win+R or sign in again.");
+                TaskbarRecovery.GiveBack();
                 System.IO.File.Delete(file);   // said once; the next checks find nothing to do
             }
             return verdict == Revival.Yes;
         }
         catch { return false; }
     }
+
+    /// <summary>The copy that wrote the record is still there. Just after the PC wakes, its record looks old until its next
+    /// refresh (timers do not count sleep). <paramref name="own"/>: this process, which may have been given the number of a
+    /// copy that has ended.</summary>
+    internal static bool IsRunning(string record, int own) =>
+        TryParse(record, out uint pid, out _, out _) && pid != own && Win.ExePath(pid) is { } exe &&
+        exe.Equals(Environment.ProcessPath, StringComparison.OrdinalIgnoreCase);
 
     const int ReviveCap = 3;
     static readonly TimeSpan Stale = TimeSpan.FromSeconds(90), CapWindow = TimeSpan.FromMinutes(30);
@@ -344,16 +399,58 @@ static class RunRecord
             DateTime.TryParseExact(s, Format, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out at);
     }
 
-    /// <summary>The crash.log note for a record the last run left behind, or null when it is not in our format.</summary>
-    internal static string? Describe(string record, DateTime windowsStarted)
+    /// <summary>The crash.log note for a record the last run left behind, or null when it is not in our format.
+    /// <paramref name="crashed"/>: Windows recorded a crash after the record was last refreshed.</summary>
+    internal static string? Describe(string record, DateTime windowsStarted, bool crashed = false)
     {
         if (!TryParse(record, out var pid, out var started, out var seen)) return null;
         var why = seen < windowsStarted
             ? "Windows has started again since then, so the PC was most likely restarted, shut down or lost power while it ran."
+            : crashed ? "Windows recorded a crash: Event Viewer, Windows Logs, Application, event 1000 names the file it happened in."
             : "Windows has not restarted since then, so it was ended from outside (Task Manager's End task, taskkill /F or another program).";
         return $"the last run (process {pid}, started {started:yyyy-MM-dd HH:mm:ss}) did not exit normally. It was last seen running at " +
                $"{seen:yyyy-MM-dd HH:mm:ss} and ended within about a minute after that. {why}";
     }
+}
+
+/// <summary>
+/// How often RestoreWin10 crashed lately, for the "three crashes within ten minutes" limit. crash.log alone misses some: a
+/// crash in native code (another program's shell extension, loaded for an icon) or a stack overflow ends the process without
+/// .NET reporting it. Windows records every kind as "Application Error" event 1000, the same record the sign-in task starts
+/// RestoreWin10 again on (SignInTask), so what is counted here is what restarts it. Events are only counted, never read.
+/// </summary>
+static class RecentCrashes
+{
+    public static int Count(TimeSpan window)
+    {
+        int logged = CrashLog.RecentFatal(window);
+        // Windows' log is asked only after a run that did not end normally. A crash can be in both: the larger number counts.
+        return logged > 0 || RunRecord.Exists ? Math.Max(logged, InWindowsLog(window)) : 0;
+    }
+
+    /// <summary>Crashes of a program of this name that Windows recorded within the window (at most <see cref="Most"/>); 0 when
+    /// its log cannot be read.</summary>
+    internal static int InWindowsLog(TimeSpan window, string program = Identity.Product + ".exe")
+    {
+        if (window <= TimeSpan.Zero) return 0;
+        var query = "*[System[Provider[@Name='Application Error'] and EventID=1000 and TimeCreated[timediff(@SystemTime) <= " +
+                    ((long)window.TotalMilliseconds).ToString(System.Globalization.CultureInfo.InvariantCulture) + $"]]] and *[EventData[Data='{program}']]";
+        nint results = EvtQuery(0, "Application", query, EvtQueryChannelPath);
+        if (results == 0) return 0;
+        try
+        {
+            var events = new nint[Most];
+            if (!EvtNext(results, Most, events, 2000, 0, out int found)) return 0;   // none is an "error" too
+            for (int i = 0; i < found; i++) EvtClose(events[i]);
+            return found;
+        }
+        finally { EvtClose(results); }
+    }
+
+    const int Most = 10, EvtQueryChannelPath = 1;
+    [DllImport("wevtapi.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern nint EvtQuery(nint session, string path, string query, int flags);
+    [DllImport("wevtapi.dll", SetLastError = true)] static extern bool EvtNext(nint results, int size, [Out] nint[] events, int timeout, int flags, out int returned);
+    [DllImport("wevtapi.dll")] static extern bool EvtClose(nint handle);
 }
 
 /// <summary>
@@ -369,15 +466,13 @@ static class CrashLog
     /// <summary>False in the elevated setup steps: elevated code never writes into the user's profile.</summary>
     public static bool Enabled { get; set; } = true;
 
-    public static void Write(string where, Exception? ex)
-    {
-        if (ex != null) Append($"[{where}] {ex}");
-    }
+    /// <summary>True when it was written. A "fatal" one, the last of a run, always has room.</summary>
+    public static bool Write(string where, Exception? ex) => ex != null && Append($"[{where}] {ex}", always: where == "fatal");
 
     /// <summary>Something worth knowing that is not an exception (a launch refused, a lock not trusted).</summary>
     public static void Note(string message) => Append($"[note] {message}");
 
-    /// <summary>Fatal crashes logged within <paramref name="window"/> before now.</summary>
+    /// <summary>Fatal crashes logged within <paramref name="window"/> before now (those .NET reports: see <see cref="RecentCrashes"/>).</summary>
     public static int RecentFatal(TimeSpan window)
     {
         try
@@ -402,9 +497,9 @@ static class CrashLog
                                                 System.Globalization.DateTimeStyles.None, out var at) &&
                          at <= now && now - at <= window);
 
-    static void Append(string text)
+    static bool Append(string text, bool always = false)
     {
-        if (!Enabled || Interlocked.Increment(ref _count) > 50) return;
+        if (!Enabled || (Interlocked.Increment(ref _count) > 50 && !always)) return false;
         try
         {
             System.IO.Directory.CreateDirectory(Identity.DataDir);
@@ -416,7 +511,13 @@ static class CrashLog
                 if (info.Exists && info.Length > MaxBytes) System.IO.File.Move(file, Identity.DataFile("crash.old.log"), overwrite: true);
             }
             System.IO.File.AppendAllText(file, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {text}{Environment.NewLine}{Environment.NewLine}");
+            return true;
         }
-        catch { }
+        catch { return false; }
     }
+
+#if DEV_BUILD
+    /// <summary>Check: as after this many entries in one session.</summary>
+    internal static void ProbeCount(int entries) => _count = entries;
+#endif
 }

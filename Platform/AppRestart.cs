@@ -52,6 +52,30 @@ static class AppRestart
         return (new string(buf).TrimEnd('\0'), flags);
     }
 
+    // ---------- signing out, shutting down ----------
+
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetProcessShutdownParameters(uint level, uint flags);
+    [DllImport("kernel32.dll")] static extern bool GetProcessShutdownParameters(out uint level, out uint flags);
+
+    /// <summary>The first of the levels Windows keeps for programs to be closed last (ordinary ones are at 0x280).</summary>
+    internal const uint LastLevel = 0x100;
+
+    /// <summary>
+    /// Has Windows ask RestoreWin10 to close only after every ordinary program has agreed to. WPF ends the program as soon
+    /// as it is asked, so when someone cancelled a restart because another program had unsaved work, RestoreWin10 could be
+    /// gone already, and nothing started it again. Programs started from RestoreWin10 do not inherit this. (It is about
+    /// signing out and shutting down only: an installer closing programs may still be refused by another one after
+    /// RestoreWin10 has closed.)
+    /// </summary>
+    public static void CloseLast()
+    {
+        if (!SetProcessShutdownParameters(LastLevel, 0))
+            CrashLog.Note($"could not ask to be closed last when Windows shuts down (error {Marshal.GetLastWin32Error()})");
+    }
+
+    /// <summary>The level Windows has on record for this process (for the checks).</summary>
+    internal static uint ShutdownLevel => GetProcessShutdownParameters(out uint level, out _) ? level : 0;
+
     // ---------- being asked to close ----------
 
     const int ENDSESSION_CLOSEAPP = 0x1;

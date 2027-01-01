@@ -59,7 +59,9 @@ static class Setup
             Message("This is a development build of RestoreWin10. Only release builds can be installed, uninstalled or used for recovery.", MB_ICONINFORMATION, quiet);
             return Failed;
         }
-        // The elevated step takes only fixed switches: nothing in its command line is a path, a name or free text.
+        // The elevated step takes only fixed switches and one number (WaitingSwitch): nothing in its command line is a path, a
+        // name or free text.
+        s_waiting = WaitingId(args);
         if (args.Contains("--install-elevated"))
             return Elevated(quiet, () => InstallElevated(signIn: !args.Contains("--no-sign-in"), start: !args.Contains("--no-start")));
         if (args.Contains("--uninstall-elevated")) return Elevated(quiet, UninstallElevated);
@@ -142,13 +144,14 @@ static class Setup
     internal static int RunInstall(bool signIn, bool startAfter, bool quiet, out bool restarted)
     {
         restarted = false;
+        bool ran = RunningShells().Count > 0;
         using var closer = ShellCloser.CloseRunning();
         var step = new List<string> { "--install-elevated", "--no-start" };
         if (!signIn) step.Add("--no-sign-in");
         if (quiet) step.Add("--quiet");
         int code = IsElevated ? Elevated(quiet, () => InstallElevated(signIn, start: false)) : Elevate(step, quiet);
         if (closer != null) restarted = closer.Restart();   // also when the install did not go through: put back what ran
-        if (code == Ok && !restarted && startAfter) StartShell();
+        if (!restarted && (code == Ok ? startAfter : ran && RunningShells().Count == 0)) StartShell();   // or put back what ran
         return code;
     }
 
@@ -215,18 +218,20 @@ static class Setup
         if (!quiet && Ask($"Remove {Name}?\n\nThe Windows 11 Start menu and taskbar come back. Your tiles and settings stay in " +
                           $"%APPDATA%\\{Name}, in case you install it again.") != IDYES)
             return Cancelled;
+        bool ran = RunningShells().Count > 0;
         int code = IsElevated ? Elevated(quiet, UninstallElevated) : Elevate("--uninstall-elevated", quiet);
         if (code is not (Ok or OkRestartPending)) return code;
 
-        // If RestoreWin10 ever crashed while replacing the taskbar, Explorer's own setting is put back. That reads and writes
-        // state.json in the user's profile, so only a non-elevated uninstaller does it.
-        if (!IsElevated) TaskbarRecovery.RestoreSavedState();
+        // If RestoreWin10 crashed or was ended while replacing the taskbar, this puts it right as far as it can: nothing is
+        // left to do it later. The one thing an elevated uninstall cannot know is said instead (HideNote; not with --quiet).
+        TaskbarRecovery.AfterUninstall(IsElevated);
+        var note = TaskbarRecovery.HideNote(IsElevated, ran, TaskbarRecovery.AutoHides);
         if (code == OkRestartPending)
         {
-            if (!quiet && Ask($"{Name} has been removed. Windows deletes its last program file when the PC restarts.\n\nRestart now?") == IDYES)
+            if (!quiet && Ask($"{Name} has been removed. Windows deletes its last program file when the PC restarts.{note}\n\nRestart now?") == IDYES)
                 Session.Restart(installUpdates: false);   // Windows' normal restart: programs with unsaved work can still object
         }
-        else Message($"{Name} has been removed.", MB_ICONINFORMATION, quiet);
+        else Message($"{Name} has been removed.{note}", MB_ICONINFORMATION, quiet);
         return Ok;
     }
 
@@ -242,6 +247,7 @@ static class Setup
     {
         var psi = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = true, Verb = "runas", WorkingDirectory = Launcher.System32 };
         foreach (var a in args) psi.ArgumentList.Add(a);
+        psi.ArgumentList.Add(WaitingSwitch + Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
         try
         {
             using var p = Process.Start(psi)!;
@@ -353,17 +359,32 @@ static class Setup
                                                 $"(Exit {Name}), then try again");
     }
 
-    /// <summary>RestoreWin10 processes started from an installed location (v1's or v2's), other than this one.</summary>
+    /// <summary>
+    /// "--waiting=1234": the process that started this elevated step and waits for it to end. Run from the installed copy (as
+    /// the documented <c>--uninstall</c> is), it looks like a running shell, and each waited for the other until setup gave
+    /// up. Only a number, and all it can do is leave one process out of <see cref="RunningShells"/>.
+    /// </summary>
+    const string WaitingSwitch = "--waiting=";
+    static int s_waiting;
+
+    internal static int WaitingId(string[] args) =>
+        args.FirstOrDefault(a => a.StartsWith(WaitingSwitch, StringComparison.Ordinal)) is { } a &&
+        int.TryParse(a.AsSpan(WaitingSwitch.Length), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int id) ? id : 0;
+
+    /// <summary>RestoreWin10 processes started from an installed location (v1's or v2's), other than this one and the one that
+    /// waits for it.</summary>
     static List<int> RunningShells()
     {
-        var installed = new[] { InstalledExe, Path.Combine(V1Dir, Name + ".exe") };
         var list = new List<int>();
         foreach (var p in Process.GetProcessesByName(Name))
             using (p)
-                if (p.Id != Environment.ProcessId && Win.ExePath((uint)p.Id) is { } exe && installed.Contains(exe, StringComparer.OrdinalIgnoreCase))
-                    list.Add(p.Id);
+                if (IsShell(p.Id, Win.ExePath((uint)p.Id), Environment.ProcessId, s_waiting)) list.Add(p.Id);
         return list;
     }
+
+    internal static bool IsShell(int id, string? exe, int own, int waiting) =>
+        id != own && id != waiting && exe != null &&
+        (exe.Equals(InstalledExe, StringComparison.OrdinalIgnoreCase) || exe.Equals(Path.Combine(V1Dir, Name + ".exe"), StringComparison.OrdinalIgnoreCase));
 
     /// <summary>Creates %ProgramFiles%\RestoreWin10 if needed (it inherits Program Files' permissions: only administrators and
     /// SYSTEM can change it) and refuses to use it if it, or Program Files itself, is a junction or link.</summary>
@@ -624,6 +645,9 @@ static class TaskbarRecovery
         var deadline = DateTime.Now.AddSeconds(5);
         while (DateTime.Now < deadline && InstalledShells().Any()) Thread.Sleep(250);
         foreach (var p in InstalledShells()) using (p) { try { p.Kill(); p.WaitForExit(3000); } catch { } }
+        // One that had to be ended (now, or earlier from outside) left its record, and the revive task would bring it back.
+        if (RunRecord.Clear())
+            CrashLog.Note("--restore-taskbar gave the Windows taskbar back; RestoreWin10 stays closed until the next sign-in or a start by hand");
 
         RestoreSavedState(force: true);
         foreach (var h in ExplorerBars()) Win.ShowWindowAsync(h, Win.SW_SHOW);
@@ -644,17 +668,75 @@ static class TaskbarRecovery
         CrashLog.Note("the last run ended while replacing the Windows taskbar; it has been given back");
     }
 
+    /// <summary>RestoreWin10 is going to stay closed after ending abruptly: Explorer's taskbar is shown, whatever the settings
+    /// say, and its own auto-hide setting put back, and programs add their tray icons to it again.</summary>
+    public static void GiveBack()
+    {
+        // Mostly Explorer has shown its bars again by itself; the icons still have to be announced.
+        if (!ShowExplorerBars()) Win.PostMessage(0xFFFF, Win.RegisterWindowMessage("TaskbarCreated"), 0, 0);
+        RecoverAfterCrash();
+    }
+
+    /// <summary>
+    /// Shows Explorer's taskbar windows if a RestoreWin10 that crashed or was ended left them hidden, and has programs add
+    /// their tray icons to that taskbar again. Windows' own windows only: no file is read or written.
+    /// </summary>
+    public static bool ShowExplorerBars()
+    {
+        var hidden = ExplorerBars().Where(h => !Win.IsWindowVisible(h)).ToList();
+        if (hidden.Count == 0) return false;
+        foreach (var h in hidden) Win.ShowWindowAsync(h, Win.SW_SHOW);
+        Win.PostMessage(0xFFFF, Win.RegisterWindowMessage("TaskbarCreated"), 0, 0);
+        return true;
+    }
+
+    /// <summary>
+    /// After uninstalling. A shell that closed when asked has given the taskbar back itself; one that crashed or was ended
+    /// has not. The setting Explorer had is in state.json, in the user's profile, which an elevated uninstaller (Settings >
+    /// Apps starts it so) neither reads nor writes: that one turns auto-hide off, as <c>--restore-taskbar</c> does when
+    /// nothing is recorded, but only when it finds the taskbar's windows left hidden. Mostly Explorer has shown them again by
+    /// itself, and only auto-hide is left on, which may as well be the user's own choice: see <see cref="HideNote"/>.
+    /// </summary>
+    public static void AfterUninstall(bool elevated)
+    {
+        if (!elevated) RestoreSavedState();
+        if (ExplorerBars().All(Win.IsWindowVisible)) return;
+        Thread.Sleep(1000);   // a shell that has only just closed: Explorer may still be showing them
+        if (ShowExplorerBars() && elevated) SetExplorerState(null);
+    }
+
+    /// <summary>Explorer's taskbar is set to hide itself.</summary>
+    public static bool AutoHides
+    {
+        get
+        {
+            var abd = new Win.APPBARDATA { cbSize = Marshal.SizeOf<Win.APPBARDATA>() };
+            return ((int)Win.SHAppBarMessage(ABM_GETSTATE, ref abd) & ABS_AUTOHIDE) != 0;
+        }
+    }
+
+    /// <summary>What to add when an elevated uninstall leaves the taskbar hiding itself and no RestoreWin10 was running that
+    /// would have put the setting back: it may be RestoreWin10's or the user's, and only the user can tell.</summary>
+    internal static string HideNote(bool elevated, bool ran, bool autoHides) => elevated && !ran && autoHides
+        ? "\n\nThe Windows taskbar is set to hide itself. If you did not choose that, turn it off in Settings > Personalization > " +
+          "Taskbar > Taskbar behaviors."
+        : "";
+
+    /// <summary>Gives Explorer's taskbar this setting; null: the one it has now, without auto-hide.</summary>
+    static void SetExplorerState(int? state)
+    {
+        var abd = new Win.APPBARDATA { cbSize = Marshal.SizeOf<Win.APPBARDATA>(), hWnd = ExplorerBars().FirstOrDefault() };
+        abd.lParam = state ?? ((int)Win.SHAppBarMessage(ABM_GETSTATE, ref abd) & ~ABS_AUTOHIDE);
+        Win.SHAppBarMessage(ABM_SETSTATE, ref abd);
+    }
+
     /// <summary>Puts back Explorer's taskbar setting if RestoreWin10 left it changed (or, with <paramref name="force"/>,
     /// turns auto-hide off when nothing was recorded). As the user only.</summary>
     public static void RestoreSavedState(bool force = false)
     {
         var st = State.Shared;
-        if (st.ExplorerTaskbarState is not int before && !force) return;
-        var tray = ExplorerBars().FirstOrDefault();
-        var abd = new Win.APPBARDATA { cbSize = Marshal.SizeOf<Win.APPBARDATA>(), hWnd = tray };
-        int state = st.ExplorerTaskbarState ?? ((int)Win.SHAppBarMessage(ABM_GETSTATE, ref abd) & ~ABS_AUTOHIDE);
-        abd.lParam = state;
-        Win.SHAppBarMessage(ABM_SETSTATE, ref abd);
+        if (st.ExplorerTaskbarState is null && !force) return;
+        SetExplorerState(st.ExplorerTaskbarState);
         st.ExplorerTaskbarState = null;
         st.Save();
     }

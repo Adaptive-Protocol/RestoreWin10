@@ -10,6 +10,7 @@ static class Win
     public const int WS_EX_TOOLWINDOW = 0x80, WS_EX_APPWINDOW = 0x40000, WS_EX_NOACTIVATE = 0x08000000;
     public const int SW_HIDE = 0, SW_SHOW = 5, SW_MINIMIZE = 6, SW_RESTORE = 9;
     public const uint WM_CLOSE = 0x10, WM_SYSCOMMAND = 0x112, SC_MINIMIZE = 0xF020, SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10, SWP_SHOWWINDOW = 0x40;
+    public const int WS_EX_TOPMOST = 0x8;
     public const int ABM_NEW = 0, ABM_REMOVE = 1, ABM_QUERYPOS = 2, ABM_SETPOS = 3, ABM_GETSTATE = 4, ABM_SETSTATE = 10;
     public const int ABN_POSCHANGED = 1, ABS_AUTOHIDE = 1;
     public const uint ABE_TOP = 1, ABE_BOTTOM = 3;

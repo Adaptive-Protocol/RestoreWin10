@@ -45,7 +45,7 @@
 | `--preview` | Taskbar at the top, Windows' taskbar left alone |
 | `--no-taskbar` | Start menu only |
 | `--exit` | Closes RestoreWin10 and gives Windows' taskbar back |
-| `--restore-taskbar` | Brings Windows' taskbar back after an abrupt end |
+| `--restore-taskbar` | Gives Windows' own taskbar back and keeps RestoreWin10 closed until you start it again |
 | `--install`, `--uninstall` | Without the window (add `--quiet` for no message boxes) |
 
 - Right-click the taskbar for its menu and **Taskbar appearance**.
@@ -59,7 +59,9 @@
   nothing to your profile
 * Every program it starts is named by full path, with arguments passed as a list; apps, tiles, pins and recent files
   must be on this PC, and web addresses and network paths are refused
-* DLLs and .NET are loaded only from Windows' and .NET's own folders; .NET startup hooks are ignored
+* Its own code, and .NET, are loaded only from its own, Windows' and .NET's folders; .NET startup hooks are ignored
+* Not covered: malware already running under your account can set other .NET variables that load its DLL into RestoreWin10,
+  the administrator step of a setup included. Icons and menus also load other programs' shell extensions, as in Explorer
 * Its single-instance lock and signals can be opened only by your account
 * Its two scheduled tasks (start at sign-in, and start again after a crash or after another program ended it) run with
   your normal rights; only administrators can change them
@@ -84,6 +86,7 @@ before it becomes known. Use [issues](../../issues) for everything else.
 
 - No notification count on the notifications button
 - System tray icons such as Bluetooth are not hosted
+- Older-style notifications (balloons from tray icons) are not shown; modern Windows notifications are
 - Taskbar is always at the bottom and locked
 - Explorer's ribbon can't be restored without injecting into Explorer
 - Search does not cover Settings pages or files

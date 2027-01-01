@@ -876,11 +876,259 @@ static class SelfTest
                 Environment.SetEnvironmentVariable("Path", pathBefore);
             }
         }
+        Since212(Check, log);
 
         log.AppendLine($"{failures} failure(s)");
         Directory.CreateDirectory(Identity.DataDir);
         File.WriteAllText(Identity.DataFile("selftest.txt"), log.ToString());
         return failures;
+    }
+
+    /// <summary>The checks added with 2.1.2 (the audit of 2.1.1).</summary>
+    static void Since212(Action<string, bool> Check, StringBuilder log)
+    {
+        // ---- 2.1.2: settings survive a cut-off save, a locked file and a damaged one ----
+        {
+            var dir = Path.Combine(Path.GetTempPath(), "RestoreWin10.SelfTest.settings");
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            Directory.CreateDirectory(dir);
+            try
+            {
+                var file = Path.Combine(dir, "state.json");
+                static byte[] Settings(string pin) => Encoding.UTF8.GetBytes(
+                    $$"""{ "TaskbarSeeded": true, "TaskbarPins": [ "C:\\Windows\\{{pin}}.exe", "\\\\server\\share\\x.exe" ] }""");
+                static string Pins(State s) => string.Join(",", s.TaskbarPins.Select(Path.GetFileNameWithoutExtension));
+
+                // A save under way, seen by a reader that opened the file before it: still the whole old file. (Written in
+                // place, the file is emptied first, which is what a power cut at that moment leaves.)
+                State.WriteFile(file, Settings("first"));
+                using (var before = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    State.WriteFile(file, Settings("second"));
+                    using var r = new StreamReader(before);
+                    Check("settings: a save never touches the old file, only takes its place", r.ReadToEnd() == Encoding.UTF8.GetString(Settings("first")) &&
+                          File.ReadAllBytes(file).SequenceEqual(Settings("second")) && !File.Exists(file + ".tmp"));
+                }
+                bool refused = false;
+                using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))   // a program that lets nobody replace it
+                    try { State.WriteFile(file, Settings("third")); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { refused = true; }
+                Check("settings: a save that cannot take the file's place says so and leaves the old file whole", refused && File.ReadAllBytes(file).SequenceEqual(Settings("second")));
+
+                var good = State.LoadFrom(file);
+                Check("settings: a file that loads well is used, checked, and kept as .bak", Pins(good) == "second" && !good.KeepFile && !good.Recovered &&
+                      File.ReadAllBytes(file + ".bak").SequenceEqual(Settings("second")));
+
+                State.WriteFile(file, Settings("newer"));
+                State locked;
+                using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) locked = State.LoadFrom(file, tries: 3);
+                Check("settings: a file another program holds is left alone, and the .bak is used for this run",
+                      Pins(locked) == "second" && locked.KeepFile && locked.Recovered && !File.Exists(file + ".bad") && File.ReadAllBytes(file).SequenceEqual(Settings("newer")));
+                var real = Identity.DataFile("state.json");
+                var was = File.Exists(real) ? File.ReadAllBytes(real) : null;
+                locked.Save();
+                Check("settings: such a run saves nothing", was == null ? !File.Exists(real) : File.ReadAllBytes(real).SequenceEqual(was));
+                var release = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                var freed = new Thread(() => { Thread.Sleep(250); release.Dispose(); });
+                freed.Start();
+                var waited = State.LoadFrom(file);
+                freed.Join();
+                Check("settings: a file held only for a moment is waited for", Pins(waited) == "newer" && !waited.KeepFile && !waited.Recovered);
+
+                // Once the program lets go, the run that had to do without the file takes it over.
+                locked.ExplorerTaskbarState = 2;
+                locked.TaskbarPins.Add(@"C:\Windows\meanwhile.exe");
+                bool early;
+                using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) early = locked.ReadAgain(file);
+                Check("settings: a file that is still held is not taken over yet", !early && locked.KeepFile && Pins(locked) == "second,meanwhile");
+                File.WriteAllBytes(file, new byte[64]);
+                early = locked.ReadAgain(file);
+                Check("settings: nor is one that turns out to be damaged", !early && locked.KeepFile && !File.Exists(file + ".bad"));
+                var full = new State { Seeded = true, TaskbarSeeded = true, WindowsPinsImported = true, StartHeight = 0.5, SearchMode = 2, ShowTaskView = false,
+                    TaskbarOptionsMigrated = true, KeepBlueWhileAccent = "0078D7", TaskbarStyle = "opaque" };
+                full.TaskbarPins.Add(Launcher.Explorer); full.TrayPinned.Add(Launcher.Explorer); full.Usage[Launcher.Explorer] = 3;
+                full.TaskbarPinLaunch[Launcher.Explorer] = @"C:\Windows\a.lnk"; full.FirstSeen[Launcher.Explorer] = new DateTime(2026, 11, 4);
+                full.Groups.Add(new("Group", new() { new(Launcher.Explorer, "W") })); full.Tiles.Add(new(Launcher.Explorer, "S"));
+                static string Text(State s) => System.Text.Json.JsonSerializer.Serialize(s);
+                var untouched = typeof(State).GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)
+                    .Where(p => p.Name != nameof(State.ExplorerTaskbarState) &&
+                                System.Text.Json.JsonSerializer.Serialize(p.GetValue(full)) == System.Text.Json.JsonSerializer.Serialize(p.GetValue(new State()))).Select(p => p.Name).ToList();
+                State.WriteFile(file, Encoding.UTF8.GetBytes(Text(full)));
+                bool taken = locked.ReadAgain(file);
+                full.ExplorerTaskbarState = 2;   // the file has none: this run's stays
+                Check($"settings: once it can be read, every setting in it is in use, and saving goes on (not covered: {untouched.Count} {string.Join(" ", untouched)})",
+                      untouched.Count == 0 && taken && !locked.KeepFile && !locked.Recovered && Text(locked) == Text(full) && !locked.ReadAgain(file));
+                using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) locked = State.LoadFrom(file, tries: 1);
+                locked.ExplorerTaskbarState = 2;
+                full.ExplorerTaskbarState = 1;   // the file has one, from a run that ended abruptly: the user's own
+                State.WriteFile(file, Encoding.UTF8.GetBytes(Text(full)));
+                Check("settings: the taskbar setting recorded in the file wins over what this run found", locked.ReadAgain(file) && locked.ExplorerTaskbarState == 1);
+                State.WriteFile(file, Settings("newer"));
+                State.LoadFrom(file);
+
+                foreach (var (what, bytes) in new[] { ("emptied", Array.Empty<byte>()), ("filled with zeros", new byte[4096]), ("cut off", Settings("cut")[..40]) })
+                {
+                    File.WriteAllBytes(file, bytes);
+                    var s = State.LoadFrom(file);
+                    Check($"settings: a file that was {what} is kept as .bad and the .bak takes its place", Pins(s) == "newer" && s.Recovered && !s.KeepFile &&
+                          File.ReadAllBytes(file + ".bad").SequenceEqual(bytes) && File.ReadAllBytes(file + ".bak").SequenceEqual(Settings("newer")));
+                }
+                State.WriteFile(file, Encoding.UTF8.GetBytes("{ }"));
+                var blank = State.LoadFrom(file);
+                Check("settings: a blank file does not take the .bak's place", Pins(blank) == "" && File.ReadAllBytes(file + ".bak").SequenceEqual(Settings("newer")));
+                File.Delete(file);
+                var none = State.LoadFrom(file);
+                Check("settings: no file at all is a first run (deleting it still resets RestoreWin10)", Pins(none) == "" && !none.Recovered && !none.KeepFile);
+                File.WriteAllBytes(file, new byte[10]); File.Delete(file + ".bak");
+                var lost = State.LoadFrom(file);
+                Check("settings: damaged and no .bak: blank, and known to be so", Pins(lost) == "" && lost.Recovered && !lost.KeepFile);
+            }
+            finally { try { Directory.Delete(dir, true); } catch { } }
+        }
+        // ---- 2.1.2: a Start Menu folder closed to this account does not empty Start ----
+        {
+            var root = Path.Combine(Path.GetTempPath(), "RestoreWin10.SelfTest.menu");
+            var closed = new DirectoryInfo(Path.Combine(root, "Closed"));
+            var me = System.Security.Principal.WindowsIdentity.GetCurrent().User!;
+            var deny = new System.Security.AccessControl.FileSystemAccessRule(me, System.Security.AccessControl.FileSystemRights.ListDirectory, System.Security.AccessControl.AccessControlType.Deny);
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(root, "Open", "Deeper"));
+                closed.Create();
+                foreach (var f in new[] { "a.lnk", @"Open\b.lnk", @"Open\Deeper\c.LNK", @"Open\other.txt", @"Closed\d.lnk" }) File.WriteAllText(Path.Combine(root, f), "");
+                File.SetAttributes(Path.Combine(root, "a.lnk"), FileAttributes.Hidden | FileAttributes.System);
+                string Found() => string.Join(" ", AppEntry.LinksIn(root).Select(Path.GetFileName).Order(StringComparer.OrdinalIgnoreCase));
+                var all = Found();
+                var acl = closed.GetAccessControl(); acl.AddAccessRule(deny); closed.SetAccessControl(acl);
+                bool isClosed = false;
+                try { Directory.GetFiles(closed.FullName); } catch (UnauthorizedAccessException) { isClosed = true; }
+                string without;
+                try { without = Found(); } catch (Exception ex) { without = ex.GetType().Name; }
+                Check($"app list: hidden shortcuts and subfolders are read, and a folder this account may not open is left out ({all} / {without})",
+                      isClosed && all == "a.lnk b.lnk c.LNK d.lnk" && without == "a.lnk b.lnk c.LNK");
+            }
+            finally
+            {
+                try { var acl = closed.GetAccessControl(); acl.RemoveAccessRule(deny); closed.SetAccessControl(acl); Directory.Delete(root, true); } catch { }
+            }
+        }
+        // ---- 2.1.2: the first Windows-key tap after Win+L ----
+        {
+            // W/w: a Windows key down/up; x/X: another key down/up. The answer has a T where a tap ended.
+            static string Taps(string keys)
+            {
+                var hook = new KeyHook();   // never installed: only its bookkeeping
+                return string.Concat(keys.Select(c => hook.IsTap(c is 'W' or 'w', c is 'W' or 'x', c is 'w' or 'X') ? "T" : "-"));
+            }
+            foreach (var (what, keys, expected) in new[]
+            {
+                ("a tap", "Ww", "-T"),
+                ("two taps", "WwWw", "-T-T"),
+                ("held down (it repeats)", "WWWWw", "----T"),
+                ("Win+E", "WxXw", "----"),
+                ("Win+E with E let go last", "WxwX", "----"),
+                ("Win+E, then a tap", "WxXwWw", "-----T"),
+                ("Win+L with Win let go on the lock screen, then a tap", "WxWw", "---T"),
+                ("Win+L with Win let go on the lock screen, then Win+E", "WxWxXw", "------"),
+                ("a key held before Win", "xWwX", "--T-"),
+                ("typing", "xXxX", "----"),
+            })
+            {
+                var got = Taps(keys);
+                Check($"Windows key: {what}: {got}", got == expected);
+            }
+        }
+        // ---- 2.1.2: asked last to close when Windows shuts down ----
+        AppRestart.CloseLast();
+        Check($"shutting down: Windows asks RestoreWin10 after the ordinary programs (level 0x{AppRestart.ShutdownLevel:x})", AppRestart.ShutdownLevel == AppRestart.LastLevel);
+        // ---- 2.1.2: crashes .NET does not report are counted from Windows' own log ----
+        {
+            var now = DateTime.UtcNow;   // (local times would be an hour out across a clock change)
+            var seen = new Dictionary<string, List<DateTime>>(StringComparer.Ordinal);
+            try
+            {
+                using var reader = new System.Diagnostics.Eventing.Reader.EventLogReader(new System.Diagnostics.Eventing.Reader.EventLogQuery("Application",
+                    System.Diagnostics.Eventing.Reader.PathType.LogName, "*[System[Provider[@Name='Application Error'] and EventID=1000]]"));
+                while (reader.ReadEvent() is { } ev)
+                    using (ev)
+                        if (ev.TimeCreated?.ToUniversalTime() is { } at && ev.Properties.Count > 0 && ev.Properties[0].Value is string p && !p.Contains('\''))
+                            (seen.TryGetValue(p, out var l) ? l : seen[p] = new()).Add(at);
+            }
+            catch (Exception ex) { log.AppendLine("info  Windows' application log could not be read: " + ex.Message); }
+            var year = TimeSpan.FromDays(400);
+            int right = seen.Count(kv => RecentCrashes.InWindowsLog(year, kv.Key) == Math.Min(10, kv.Value.Count(t => now - t < year)));
+            int newest = seen.Count(kv => RecentCrashes.InWindowsLog(now - kv.Value.Max() + TimeSpan.FromMinutes(1), kv.Key) >= 1 &&
+                                          RecentCrashes.InWindowsLog(now - kv.Value.Max() - TimeSpan.FromMinutes(1), kv.Key) == 0);
+            Check($"crash loop: Windows' log is counted right for every program in it, and only within the time asked for ({right} and {newest} of {seen.Count} programs)",
+                  seen.Count > 0 && right == seen.Count && newest == seen.Count);
+            Check("crash loop: a program that never crashed counts 0, and so does no time at all",
+                  RecentCrashes.InWindowsLog(year, "RestoreWin10.SelfTest.NoSuchProgram.exe") == 0 && RecentCrashes.InWindowsLog(TimeSpan.Zero) == 0);
+            var boot = new DateTime(2026, 11, 4, 12, 15, 19);
+            var note = RunRecord.Describe("pid=4321 started=2026-11-04T12:16:48 seen=2026-11-06T07:31:00", boot, crashed: true);
+            Check("run record: a crash Windows recorded is called one, and does not count as ended from outside",
+                  note != null && note.Contains("recorded a crash") && !note.Contains("from outside") &&
+                  CrashLog.CountForcedEnds(new[] { "2026-11-06 07:33:00 [note] " + note }, new DateTime(2026, 11, 6, 7, 35, 0), TimeSpan.FromMinutes(30)) == 0);
+        }
+        // ---- 2.1.2: a crash always gets into crash.log, or is known not to have ----
+        {
+            var crashLog = Identity.DataFile("crash.log");
+            var test = new InvalidOperationException("self-test, not a crash");
+            CrashLog.ProbeCount(60);
+            bool ordinary = CrashLog.Write("self-test", test), fatal = CrashLog.Write("fatal", test), unwritable;
+            using (new FileStream(crashLog, FileMode.Open, FileAccess.Read, FileShare.None)) unwritable = CrashLog.Write("fatal", test);
+            CrashLog.ProbeCount(0);
+            Check("crash loop: a crash is written after 50 other entries too, and one that could not be written is known",
+                  !ordinary && fatal && !unwritable && CrashLog.RecentFatal(TimeSpan.FromMinutes(1)) > 0);
+        }
+        // ---- 2.1.2: a record that looks old just after the PC wakes ----
+        {
+            static string Record(int pid) => $"pid={pid} started=2026-11-04T12:16:48 seen=2026-11-06T07:31:00";
+            Check("run record: a RestoreWin10 that is still running is not revived or given up, whatever its record's age",
+                  RunRecord.IsRunning(Record(Environment.ProcessId), own: 0) && !RunRecord.IsRunning(Record(Environment.ProcessId), own: Environment.ProcessId) &&
+                  !RunRecord.IsRunning(Record(4), own: 0) && !RunRecord.IsRunning("", own: 0));
+        }
+        // ---- 2.1.2: a full-screen game switching the screen's mode changes nothing for the bar ----
+        {
+            static Win.RECT R(int l, int t, int r, int b) => new() { Left = l, Top = t, Right = r, Bottom = b };
+            var bar = R(0, 1400, 2560, 1440); var clear = R(0, 0, 2560, 1400); var all = R(0, 0, 2560, 1440);
+            Check("taskbar: left alone after a screen change that changed nothing for it, at the bottom and (preview) at the top",
+                  Taskbar.InPlace(bar, bar, bar, clear, top: false) && Taskbar.InPlace(R(0, 0, 2560, 40), R(0, 0, 2560, 40), R(0, 0, 2560, 40), R(0, 40, 2560, 1440), top: true));
+            foreach (var (what, asked, docked, window, work) in new[]
+            {
+                ("another resolution", R(0, 1040, 1920, 1080), bar, bar, clear),
+                ("another scale", R(0, 1360, 2560, 1440), bar, bar, clear),
+                ("Windows moved it", bar, bar, R(0, 1040, 1920, 1080), clear),
+                ("its strip is not kept clear", bar, bar, bar, all),
+                ("it sits above another app bar's strip", bar, R(0, 1352, 2560, 1392), R(0, 1352, 2560, 1392), R(0, 0, 2560, 1352)),
+                ("it was never docked", bar, new Win.RECT(), bar, clear),
+            })
+                Check($"taskbar: docked again after a screen change: {what}", !Taskbar.InPlace(asked, docked, window, work, top: false));
+        }
+        // ---- 2.1.2: an elevated uninstall says what it cannot put right ----
+        Check("uninstall: the taskbar left hiding itself is mentioned only when no RestoreWin10 was there to put it back, and only elevated",
+              TaskbarRecovery.HideNote(true, false, true).Contains("Taskbar behaviors") && TaskbarRecovery.HideNote(true, true, true) == "" &&
+              TaskbarRecovery.HideNote(true, false, false) == "" && TaskbarRecovery.HideNote(false, false, true) == "");
+        // ---- 2.1.2: --restore-taskbar and the crash limit take the run record away, whoever wrote it ----
+        {
+            var record = Identity.DataFile("running.txt");
+            Directory.CreateDirectory(Identity.DataDir);
+            var was = File.Exists(record) ? File.ReadAllText(record) : null;
+            File.WriteAllText(record, "pid=4 started=2026-11-04T12:16:48 seen=2026-11-06T07:31:00");
+            bool there = RunRecord.Exists, cleared = RunRecord.Clear(), gone = !File.Exists(record), again = RunRecord.Clear();
+            if (was != null) File.WriteAllText(record, was);
+            Check("run record: cleared so that the revive task leaves RestoreWin10 closed; nothing to clear is no error", there && cleared && gone && !again);
+        }
+        // ---- 2.1.2: setup does not wait for the copy that waits for it ----
+        {
+            var exe = Setup.InstalledExe;
+            Check("setup: the running shell is waited for, not this step nor the copy that started it",
+                  Setup.IsShell(100, exe, own: 300, waiting: 200) && Setup.IsShell(100, exe.ToUpperInvariant(), 300, 200) &&
+                  !Setup.IsShell(200, exe, 300, 200) && !Setup.IsShell(300, exe, 300, 200) && Setup.IsShell(200, exe, 300, 0) &&
+                  !Setup.IsShell(100, @"C:\Users\a\Downloads\RestoreWin10.exe", 300, 200) && !Setup.IsShell(100, null, 300, 200));
+            Check("setup: the number of that copy is read as a plain number or not at all",
+                  Setup.WaitingId(new[] { "--uninstall-elevated", "--quiet", "--waiting=1234" }) == 1234 &&
+                  new[] { "--waiting=", "--waiting=-5", "--waiting=+5", "--waiting= 5", "--waiting=5x", "--waiting=0x10", "--waiting=99999999999", "waiting=5" }
+                      .All(a => Setup.WaitingId(new[] { "--uninstall-elevated", a }) == 0) && Setup.WaitingId(Array.Empty<string>()) == 0);
+        }
     }
 
     /// <summary>The Unicode form, as Windows itself sends its announcements (Win.SendMessage is bound to the ANSI form).</summary>

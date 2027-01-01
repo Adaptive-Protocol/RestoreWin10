@@ -337,7 +337,7 @@ public sealed class TrayHost : IDisposable
         Rebuild();
     }
 
-    void Rebuild()
+    internal void Rebuild()
     {
         static void Sync(ObservableCollection<TrayIcon> target, List<TrayIcon> wanted)
         {

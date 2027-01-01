@@ -73,6 +73,14 @@ public sealed class AppEntry
         Cache.TryGetValue(Path, out var icon) ? icon
         : Cache.GetOrAdd(Path, IsControlPanel ? ControlPanelIcon(IconSource) : LoadIcon(Path));
 
+    /// <summary>Store apps whose icon Windows could not give yet are asked for again: a tile can be shown before Windows
+    /// has its list of Store apps ready.</summary>
+    public static void RetryMissingStoreIcons()
+    {
+        foreach (var kv in Cache)
+            if (kv.Value == null && kv.Key.StartsWith("shell:AppsFolder", StringComparison.OrdinalIgnoreCase)) Cache.TryRemove(kv);
+    }
+
     /// <summary>A Control Panel entry's icon from the file Windows names for it (read as data, never run); otherwise
     /// Control Panel's own icon.</summary>
     internal static BitmapSource? ControlPanelIcon(string? source) => IconFromSource(source) ?? PanelIcon.Value;
@@ -197,7 +205,7 @@ public sealed class AppEntry
         var folderNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);   // folder path -> name shown
         var map = new Dictionary<string, AppEntry>(StringComparer.OrdinalIgnoreCase);
         foreach (var root in ProgramRoots.Where(Directory.Exists))
-            foreach (var f in Directory.EnumerateFiles(root, "*.lnk", SearchOption.AllDirectories))
+            foreach (var f in LinksIn(root))
             {
                 var n = System.IO.Path.GetFileNameWithoutExtension(f);
                 if (n.Contains("uninstall", StringComparison.OrdinalIgnoreCase)) continue;
@@ -216,6 +224,17 @@ public sealed class AppEntry
             }
         return map.Values.OrderBy(a => a.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
     }
+
+    /// <summary>
+    /// Every shortcut below a folder, hidden ones included. Subfolders this account may not open are left out (a company PC
+    /// can close Administrative Tools, for one); with SearchOption.AllDirectories one of those stopped the whole scan.
+    /// </summary>
+    internal static IEnumerable<string> LinksIn(string root) =>
+        Directory.EnumerateFiles(root, "*.lnk", new EnumerationOptions
+        {
+            RecurseSubdirectories = true, IgnoreInaccessible = true,
+            AttributesToSkip = 0, MatchType = MatchType.Win32,   // otherwise exactly as SearchOption.AllDirectories
+        });
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct SHFILEINFO

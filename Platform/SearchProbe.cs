@@ -339,6 +339,33 @@ static class SearchProbe
                                                      : g < 0 ? "not a result: fewer than two apps in the list"
                                                      : result == c.Expected(f + 1, g + 1, count) ? "pass" : "FAIL, expected: " + c.Expected(f + 1, g + 1, count)));
         }
+        // Tiles before the list of Store apps is there: every one is shown, so a change then saves every one.
+        {
+            const string calc = @"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", notes = @"shell:AppsFolder\Example.Notes_8wekyb3d8bbwe!App";
+            var saved = new List<State.GroupRef>
+            {
+                new("Store only", new() { new(calc, "W") }),
+                new("Mixed", new() { new(Launcher.Explorer, "S"), new("", "M", new() { new(notes, "S"), new(calc, "M") }, "Folder"), new(notes, "L") }),
+            };
+            var (tiles, held) = menu.ProbeTilesBeforeScan(saved);
+            static string Text(List<State.GroupRef> groups) => System.Text.Json.JsonSerializer.Serialize(groups);
+            Verdict("Tiles: changed before the Store apps are known -> " + (Text(tiles) == Text(saved) ? "pass" : "FAIL, saved: " + Text(tiles)));
+            Verdict("Tiles: changed before any tiles are loaded -> " + (held ? "pass" : "FAIL, it was saved"));
+            var (kept, forgotten) = menu.ProbeUnreadShortcuts();
+            Verdict("App list: after the Start Menu folders could not be read, no program is forgotten -> " +
+                    (kept && forgotten ? "pass" : !forgotten ? "not a result (Start is open)" : "FAIL"));
+            // A full-screen game above the bar: the bar may not come up over it again when it is placed (all off-screen).
+            Taskbar.Offscreen = true;
+            var bar = new Taskbar(menu, replace: false);
+            bar.Show();
+            var game = new Window { WindowStyle = WindowStyle.None, ShowInTaskbar = false, ShowActivated = false, Topmost = true, Left = -32000, Top = -32000, Width = 300, Height = 200 };
+            game.Show();
+            var (was, stays, regained) = bar.ProbePlace(new System.Windows.Interop.WindowInteropHelper(game).Handle);
+            game.Close(); bar.Close();
+            Verdict("Taskbar: placed again under a topmost window that went above it -> " + (!was ? "not a result" : stays ? "pass" : "FAIL, it came up over that window"));
+            Verdict("Taskbar: one that lost its topmost place gets it back -> " + (regained ? "pass" : "FAIL"));
+            Verdict($"Shutting down: the shell itself asked to be closed last (level 0x{AppRestart.ShutdownLevel:x}) -> " + (AppRestart.ShutdownLevel == AppRestart.LastLevel ? "pass" : "FAIL"));
+        }
         log.AppendLine($"key checks: {pass} pass, {fail} FAIL, {none} not a result");
         log.AppendLine($"  Windows' Start settings as this copy reads them: most used {Personalization.ShowMostUsed}, recently added {Personalization.ShowRecentlyAdded}");
         // The rows by kind, never by name: the probes name nothing of the PC's own apps.

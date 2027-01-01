@@ -93,26 +93,41 @@ public sealed class KeyHook : IDisposable
                 bool down = w == WM_KEYDOWN || w == WM_SYSKEYDOWN;
                 bool up = w == WM_KEYUP || w == WM_SYSKEYUP;
                 bool isWin = k.vkCode == VK_LWIN || k.vkCode == VK_RWIN;
-                if (isWin && down) { if (!_winDown) _alone = true; _winDown = true; }
-                else if (!isWin && down && _winDown) _alone = false;
-                else if (isWin && up)
+                if (IsTap(isWin, down, up))
                 {
-                    bool tap = _winDown && _alone;
-                    _winDown = false; _alone = false;
-                    if (tap)
-                    {
-                        // Inject an unassigned key so Explorer sees "Win + other" and skips its Start menu.
-                        var inp = new INPUT[2];
-                        inp[0].type = inp[1].type = 1;
-                        inp[0].ki.vk = inp[1].ki.vk = 0xE8;
-                        inp[1].ki.flags = 2;
-                        SendInput(2, inp, Marshal.SizeOf<INPUT>());
-                        WinKeyTapped?.Invoke();
-                    }
+                    // Inject an unassigned key so Explorer sees "Win + other" and skips its Start menu.
+                    var inp = new INPUT[2];
+                    inp[0].type = inp[1].type = 1;
+                    inp[0].ki.vk = inp[1].ki.vk = 0xE8;
+                    inp[1].ki.flags = 2;
+                    SendInput(2, inp, Marshal.SizeOf<INPUT>());
+                    WinKeyTapped?.Invoke();
                 }
             }
         }
         return CallNextHookEx(_hook, code, w, l);
+    }
+
+    /// <summary>
+    /// Notes one key going down or up; true when it completes a Windows-key tap.
+    /// <para>
+    /// Every Windows-key press starts afresh, also when the last one was never seen to end: after Win+L (or Win with a UAC
+    /// prompt opening) the key comes up on the lock screen's own desktop, where this hook does not run, and the first tap
+    /// after unlocking was then taken for the end of that press and opened Windows 11's Start. A key held down repeats only
+    /// until another key goes down, so a repeat cannot pass Win+E off as a tap.
+    /// </para>
+    /// </summary>
+    internal bool IsTap(bool isWin, bool down, bool up)
+    {
+        if (isWin && down) _alone = _winDown = true;
+        else if (!isWin && down) _alone = false;
+        else if (isWin && up)
+        {
+            bool tap = _winDown && _alone;
+            _winDown = _alone = false;
+            return tap;
+        }
+        return false;
     }
 
     public void Dispose()

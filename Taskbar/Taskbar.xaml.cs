@@ -199,8 +199,10 @@ public partial class Taskbar : Window
     /// to it. Everything is in physical pixels of that monitor, at that monitor's own scaling.
     /// <paramref name="force"/> false (another app bar moved): the edge is only re-claimed if our spot actually changed,
     /// so two bars answering each other's notifications cannot ping-pong.
+    /// <paramref name="screensChanged"/>: Windows announced a change of the screens. A full-screen game switching the
+    /// screen's mode is one too, mostly without any change for the bar, which then stays exactly as it is (InPlace).
     /// </summary>
-    void Dock(bool force)
+    void Dock(bool force, bool screensChanged = false)
     {
         if (!_registered) return;
         var scr = _main ? Screens.Primary : Screens.ByDevice(_device);
@@ -214,6 +216,12 @@ public partial class Taskbar : Window
         var abd = NewAppBarData();
         abd.rc = new Win.RECT { Left = m.Left, Right = m.Right, Top = top ? m.Top : m.Bottom - h, Bottom = top ? m.Top + h : m.Bottom };
         var asked = abd.rc;
+        if (screensChanged && Win.GetWindowRect(_hwnd, out var now) && InPlace(asked, _dockedRect, now, scr.Work, top))
+        {
+            s_docked[_device] = _dockedRect;   // another bar may have noted itself for this screen meanwhile (Start's place)
+            DockLog($"{_device} left as it is: nothing changed for this bar");
+            return;
+        }
         AppBar.Send(Win.ABM_QUERYPOS, ref abd);
         var queried = abd.rc;
         if (top) abd.rc.Bottom = abd.rc.Top + h; else abd.rc.Top = abd.rc.Bottom - h;
@@ -225,8 +233,26 @@ public partial class Taskbar : Window
             s_docked[_device] = abd.rc;
             DockLog($"{_device} claimed {R(abd.rc)} (asked {R(asked)}, offered {R(queried)})");
         }
-        Win.SetWindowPos(_hwnd, -1 /* TOPMOST */, abd.rc.Left, abd.rc.Top, abd.rc.Right - abd.rc.Left, h, Win.SWP_NOACTIVATE | Win.SWP_SHOWWINDOW);
+        Place(abd.rc);
     }
+
+    /// <summary>
+    /// Moves the bar there. One that is already among the topmost windows keeps its place in their order: a full-screen game
+    /// puts itself above the bar, and a bar that then came up over it made the game lose the screen and minimise itself.
+    /// </summary>
+    void Place(Win.RECT rc)
+    {
+        bool topmost = (Win.GetWindowLong(_hwnd, Win.GWL_EXSTYLE) & Win.WS_EX_TOPMOST) != 0;
+        Win.SetWindowPos(_hwnd, -1 /* TOPMOST */, rc.Left, rc.Top, rc.Right - rc.Left, rc.Bottom - rc.Top,
+                         Win.SWP_NOACTIVATE | Win.SWP_SHOWWINDOW | (topmost ? Win.SWP_NOZORDER : 0));
+    }
+
+    /// <summary>The bar is where it would be docked now (<paramref name="asked"/>): it claimed that edge, its window is there,
+    /// and the strip is kept clear of maximised windows.</summary>
+    internal static bool InPlace(Win.RECT asked, Win.RECT docked, Win.RECT window, Win.RECT work, bool top) =>
+        asked.Equals(docked) && window.Equals(docked) && KeptClear(docked, work, top);
+
+    static bool KeptClear(Win.RECT docked, Win.RECT work, bool top) => top ? work.Top >= docked.Bottom : work.Bottom <= docked.Top;
 
     static string R(Win.RECT r) => $"{r.Left},{r.Top}-{r.Right},{r.Bottom}";
 
@@ -262,8 +288,7 @@ public partial class Taskbar : Window
         var scr = Screens.ByDevice(_device);
         if (scr == null) return;
         var work = scr.Work;
-        bool ok = _replace ? work.Bottom <= _dockedRect.Top : work.Top >= _dockedRect.Bottom;
-        if (ok) return;
+        if (KeptClear(_dockedRect, work, top: !_replace)) return;
         long now = Environment.TickCount64;
         while (_workFixes.Count > 0 && now - _workFixes.Peek() > 5 * 60_000) _workFixes.Dequeue();
         if (_workFixes.Count >= 3) return;
@@ -289,7 +314,7 @@ public partial class Taskbar : Window
         if (msg == _callbackMsg && (int)wParam == Win.ABN_POSCHANGED) Dock(force: false);
         else if (msg == 0x007E /* WM_DISPLAYCHANGE */ || msg == 0x02E0 /* WM_DPICHANGED */)
         {
-            Dispatcher.BeginInvoke(() => Dock(force: true));
+            Dispatcher.BeginInvoke(() => Dock(force: true, screensChanged: true));
             if (msg == 0x007E && _main) DisplaysChanged?.Invoke();
         }
         // Settings > Taskbar > "Show my taskbar on all displays" and friends announce themselves as "TraySettings". (Work-area
@@ -381,14 +406,26 @@ public partial class Taskbar : Window
         StyleChosen?.Invoke();
     }
 
+    /// <summary>The settings were read again (<see cref="State.ReadAgain"/>): this, the main, bar shows them; the others follow.</summary>
+    public void SettingsReadAgain()
+    {
+        _tracker.ResetOrder();   // or the pins' order from before would be saved over theirs
+        _tracker.Refresh();
+        _tray?.Rebuild();
+        StyleChosen?.Invoke();
+    }
+
     // ---------- native taskbar (replace mode only) ----------
 
     // Explorer's own taskbar windows. Captured once, BEFORE the tray host creates a window of the same class name
     // (after that, looking the class up would find ours first).
     readonly List<nint> _nativeBars = new();
 
+    volatile bool _givenBack;   // the process is ending after a crash: the 300 ms timer must not hide Explorer's bars again
+
     void HideNativeBars(bool save = false)
     {
+        if (_givenBack) return;
         if (save)
         {
             var abd = NewAppBarData();
@@ -399,6 +436,9 @@ public partial class Taskbar : Window
             else
             {
                 _savedState = (int)AppBar.Send(Win.ABM_GETSTATE, ref abd);
+                // The settings could not be used, so whether the last run ended abruptly is not known: auto-hide may well be
+                // RestoreWin10's own, and must not be taken for the user's setting.
+                if (st.Recovered) _savedState &= ~Win.ABS_AUTOHIDE;
                 st.ExplorerTaskbarState = _savedState;
                 st.Save();
             }
@@ -439,8 +479,29 @@ public partial class Taskbar : Window
         _tray?.EnsureOnTop();
     }
 
-    /// <summary>Re-claims the screen edge (the app calls this after the screens change).</summary>
-    public void Redock() => Dock(force: true);
+    /// <summary>Re-claims the screen edge if anything changed for this bar (the app calls this after the screens change).</summary>
+    public void Redock() => Dock(force: true, screensChanged: true);
+
+#if DEV_BUILD
+    /// <summary>Check (an off-screen bar): a topmost window that went above the bar is still above it after the bar was placed
+    /// again, and a bar that lost its topmost place gets it back.</summary>
+    internal (bool WasAbove, bool StaysAbove, bool TopmostAgain) ProbePlace(nint above)
+    {
+        bool Above()
+        {
+            for (nint h = Win.GetWindow(_hwnd, 3 /* GW_HWNDPREV: the one above */); h != 0; h = Win.GetWindow(h, 3)) if (h == above) return true;
+            return false;
+        }
+        Win.GetWindowRect(_hwnd, out var rc);
+        bool was = Above();
+        Place(rc);
+        bool stays = Above();
+        Win.SetWindowPos(_hwnd, -2 /* NOTOPMOST */, 0, 0, 0, 0, Win.SWP_NOMOVE | Win.SWP_NOSIZE | Win.SWP_NOACTIVATE);
+        bool lost = (Win.GetWindowLong(_hwnd, Win.GWL_EXSTYLE) & Win.WS_EX_TOPMOST) == 0;
+        Place(rc);
+        return (was, stays, lost && (Win.GetWindowLong(_hwnd, Win.GWL_EXSTYLE) & Win.WS_EX_TOPMOST) != 0);
+    }
+#endif
 
     // Where each bar is docked, by screen, so the Start menu can sit against the bar itself.
     static readonly Dictionary<string, Win.RECT> s_docked = new(StringComparer.OrdinalIgnoreCase);
@@ -464,6 +525,7 @@ public partial class Taskbar : Window
     public void EmergencyRestore()
     {
         if (!_replace || !_main) return;
+        _givenBack = true;
         try { RestoreNativeBars(); } catch { }
         Win.PostMessage(0xFFFF, Win.RegisterWindowMessage("TaskbarCreated"), 0, 0);   // tray icons go back to Explorer
     }
@@ -471,7 +533,8 @@ public partial class Taskbar : Window
     void RestoreNativeBars()
     {
         var abd = NewAppBarData();
-        abd.lParam = _savedState;
+        // (state.json may have been read later than this bar started; kept, because this can run twice.)
+        abd.lParam = _savedState = State.Shared.ExplorerTaskbarState ?? _savedState;
         AppBar.Send(Win.ABM_SETSTATE, ref abd);
         foreach (var h in _nativeBars) Win.ShowWindowAsync(h, Win.SW_SHOW);
         State.Shared.ExplorerTaskbarState = null;   // put back: nothing left to recover

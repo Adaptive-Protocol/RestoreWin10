@@ -40,7 +40,11 @@
          it, the same commit also builds to the same exe in any folder. -->
     <EnableSourceLink>false</EnableSourceLink>
     <!-- No .NET startup hooks: a DOTNET_STARTUP_HOOKS variable set for this account cannot load code into RestoreWin10,
-         including into the elevated setup step. -->
+         including into the elevated setup step. This closes that one way only. .NET has others that no project setting
+         switches off and that act before Main (the profiler: CORECLR_ENABLE_PROFILING with CORECLR_PROFILER_PATH; another
+         garbage collector: DOTNET_GCPath; diagnostic ports; extra dependencies). A program already running as this user can
+         set them, and the elevated step then loads its DLL once the user approves the prompt. Known limit, said in the
+         README; only an elevated step that does not use .NET would close it. -->
     <StartupHookSupport>false</StartupHookSupport>
     <!-- Program.Main handles setup before WPF loads, then starts App. -->
     <StartupObject>RestoreWin10.Program</StartupObject>
@@ -52,7 +56,7 @@
     <Description>Windows 10 Start menu and taskbar for Windows 11</Description>
     <Company>RestoreWin10</Company>
     <Copyright>Copyright (c) 2026 RestoreWin10</Copyright>
-    <Version>2.1.1</Version>
+    <Version>2.1.2</Version>
   </PropertyGroup>
 
   <!-- Debug builds are development copies (Platform\Identity.cs): they run next to the installed RestoreWin10 and

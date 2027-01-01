@@ -1,5 +1,50 @@
 # Changelog
 
+## 2.1.2 (2027-01-01)
+
+### Your settings and tiles
+
+* A power cut, a crash or a full disk during a save could empty the settings file, and all tiles, pins and options with
+  it. The new file is now written aside and takes the old one's place only when it is complete.
+* A settings file that another program held at the start was taken for a damaged one and replaced by first-run settings.
+  It is now waited for, and if it stays locked it is left alone and picked up as soon as it can be read; until then,
+  changes are not kept. The settings from the last good start are kept as `state.json.bak` and used when the file is
+  locked or damaged.
+* Moving, resizing, pinning or unpinning a tile in the first moments after RestoreWin10 started removed every Store app's
+  tile for good.
+* One Start Menu folder closed to your account (on some company PCs) left Start without apps and tiles.
+
+### Staying there
+
+* When you cancelled a restart or sign-out because a program had unsaved work, RestoreWin10 could already be gone. Windows
+  now asks it last.
+* Crashes caused by another program's DLL were not counted by the limit of three crashes in ten minutes, so RestoreWin10
+  could crash and start without end. They are counted now, from Windows' own record.
+* `--restore-taskbar` closed a RestoreWin10 that did not answer, but it came back a few minutes later. It now stays closed
+  until you sign in again or start it.
+* `--uninstall` and `--install` started from the installed copy waited for themselves and failed after 15 seconds.
+* Uninstalling after RestoreWin10 had crashed or been ended in Task Manager could leave the Windows taskbar hidden or set
+  to hide itself. It is shown again now. From *Settings › Apps*, the uninstaller cannot know whether you chose the hiding
+  yourself, so it tells you where to turn it off.
+* After three crashes in ten minutes, or a fourth end from outside within 30, the Windows taskbar is given back with its
+  own settings.
+* An install that failed or was cancelled could leave a RestoreWin10 that had been running closed.
+
+### Full-screen games
+
+* A game in full screen at another resolution than the desktop's minimised itself as soon as it opened: RestoreWin10 took
+  the change of screen mode for a reason to claim its place again, and came up over the game. The taskbar now stays as it
+  is when nothing changed for it, and never comes up over a window that went above it.
+
+### Windows key
+
+* The first press after unlocking a PC locked with Win+L could open Windows 11's Start menu instead.
+
+### Documentation
+
+* The README said that DLLs are loaded only from Windows' and .NET's own folders. That is not so in two cases, which it now
+  names.
+
 ## 2.1.1 (2026-12-15)
 
 ### Start menu

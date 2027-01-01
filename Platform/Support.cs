@@ -79,16 +79,41 @@ public sealed class State
     /// <summary>Far above any real state.json (tens of KB): a bigger file is not read at all, but kept as state.json.bad.</summary>
     const long MaxFileBytes = 4 * 1024 * 1024;
 
+    // (Internal, so neither is written to state.json.)
+    /// <summary>state.json is there but could not be read, so it is not written: the file may be perfectly good. Until
+    /// <see cref="ReadAgain"/> has read it.</summary>
+    internal bool KeepFile { get; private set; }
+    /// <summary>state.json could not be used (unreadable or damaged): what this run knows is older, or nothing at all.</summary>
+    internal bool Recovered { get; private set; }
+
     public static State Load() => LoadFrom(File_);
 
-    /// <summary>Reads a settings file (the real one, or a test copy), keeping a file it cannot use as *.bad.</summary>
-    internal static State LoadFrom(string file)
+    /// <summary>
+    /// Reads a settings file (the real one, or a test copy). No file: the first run. One that loads well is kept as *.bak
+    /// too, for a later start that cannot use the file itself:
+    /// <list type="bullet">
+    /// <item>it cannot be read (another program holds it, tried for about a second): the *.bak is used and nothing is saved
+    /// until the file can be read (<see cref="ReadAgain"/>), or else until the next start;</item>
+    /// <item>it is damaged: it is kept as *.bad and the *.bak takes its place.</item>
+    /// </list>
+    /// </summary>
+    internal static State LoadFrom(string file, int tries = 10)
     {
-        if (!File.Exists(file)) return new State();
+        var name = Path.GetFileName(file);
         try
         {
-            if (new FileInfo(file).Length > MaxFileBytes) throw new InvalidDataException("state.json is too large to be RestoreWin10's");
-            var s = Parse(File.ReadAllText(file), out var rejected);
+            byte[] bytes;
+            try { bytes = ReadFile(file, tries); }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return new State(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                var old = Earlier(file, out bool found);
+                old.KeepFile = old.Recovered = true;
+                CrashLog.Note($"{name} could not be read ({ex.Message}). It is left as it is, and RestoreWin10 tries it again every few seconds while it runs. Until it can be read, it uses " +
+                              (found ? "the settings from an earlier start" : "first-run settings") + ", and changes to tiles, pins and options are not kept.");
+                return old;
+            }
+            var s = Parse(new StreamReader(new MemoryStream(bytes)).ReadToEnd(), out var rejected);
             if (rejected.Count > 0)
             {
                 // Keep the file as it was, and say what was left out, before the next save rewrites it.
@@ -96,16 +121,127 @@ public sealed class State
                 CrashLog.Note($"state.json: {rejected.Count} entries left out (kept in state.json.rejected): " +
                               string.Join(" | ", rejected.Take(20).Select(r => r.Length > 200 ? r[..200] + "…" : r)));
             }
+            // Never from a blank first-run file: it would take the place of a copy worth having.
+            if (s.Seeded || s.TaskbarSeeded)
+                try { WriteFile(file + ".bak", bytes); } catch (Exception ex) { CrashLog.Write($"keeping {name}.bak", ex); }
             return s;
         }
         catch (Exception ex)
         {
-            // Never let a read failure masquerade as "first run": keep the file as evidence and start blank.
-            try { File.Copy(file, file + ".bad", overwrite: true); } catch { }
-            CrashLog.Note($"{Path.GetFileName(file)} could not be used ({ex.Message}); it is kept as {Path.GetFileName(file)}.bad and RestoreWin10 started blank");
-            return new State();
+            // Damaged. Never let that masquerade as "first run": the file is kept as evidence, or else not written over.
+            bool kept = false;
+            try { File.Copy(file, file + ".bad", overwrite: true); kept = true; } catch { }
+            var s = Earlier(file, out bool found);
+            s.Recovered = true;
+            s.KeepFile = !kept;
+            CrashLog.Note($"{name} could not be used ({ex.Message}); " +
+                          (kept ? $"it is kept as {name}.bad" : "it could not be copied, so it is left as it is and nothing is saved in this run") +
+                          (found ? ", and RestoreWin10 went on with the settings from an earlier start" : ", and RestoreWin10 started blank"));
+            return s;
         }
     }
+
+    /// <summary>
+    /// One more try at a settings file that could not be read at the start. True once it could: this copy, which Start and the
+    /// taskbar share, then holds what is in the file (what was changed meanwhile gives way to it) and may save again. Still
+    /// locked, or damaged: false, and nothing has changed.
+    /// </summary>
+    internal bool ReadAgain(string? file = null)
+    {
+        if (!KeepFile) return false;
+        file ??= File_;
+        try { Parse(new StreamReader(new MemoryStream(ReadFile(file, tries: 1))).ReadToEnd(), out _); } catch { return false; }
+        var s = LoadFrom(file);
+        if (s.KeepFile) return false;
+        // Recorded in the file: from a run that ended abruptly, so the user's own setting. Else what this run found.
+        s.ExplorerTaskbarState ??= ExplorerTaskbarState;
+        foreach (var p in typeof(State).GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)) p.SetValue(this, p.GetValue(s));
+        KeepFile = false;
+        Recovered = s.Recovered;
+        CrashLog.Note($"{Path.GetFileName(file)} can be read again: its settings are in use, and changes are kept from now on.");
+        return true;
+    }
+
+    /// <summary>The settings kept at an earlier start (*.bak), checked exactly like the file itself (F-08); blank without one.</summary>
+    static State Earlier(string file, out bool found)
+    {
+        found = false;
+        try
+        {
+            var s = Parse(new StreamReader(new MemoryStream(ReadFile(file + ".bak", tries: 1))).ReadToEnd(), out _);
+            found = true;
+            return s;
+        }
+        catch { return new State(); }
+    }
+
+    /// <summary>The whole file, also while another program has it open; tried again every 100 ms while it cannot be read.</summary>
+    static byte[] ReadFile(string file, int tries)
+    {
+        for (int i = 1; ; i++)
+            try
+            {
+                using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                if (fs.Length > MaxFileBytes) throw new InvalidDataException("it is too large to be RestoreWin10's");
+                var bytes = new byte[fs.Length];
+                fs.ReadExactly(bytes);
+                return bytes;
+            }
+            catch (Exception ex) when (i < tries && ex is IOException and not (FileNotFoundException or DirectoryNotFoundException) or UnauthorizedAccessException)
+            {
+                Thread.Sleep(100);
+            }
+    }
+
+    static readonly object WriteGate = new();
+
+    /// <summary>
+    /// Writes a file so that a power cut, a crash or a full disk leaves either the old one or the new one, whole: written
+    /// aside, forced to the disk, then moved into place. While a program that lets nobody replace it has the old file open,
+    /// the move is tried again briefly; after that the old file stays and the caller gets the error (never a write in place).
+    /// </summary>
+    internal static void WriteFile(string file, byte[] bytes)
+    {
+        lock (WriteGate)
+        {
+            var aside = file + ".tmp";
+            using (var fs = new FileStream(aside, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(bytes);
+                fs.Flush(flushToDisk: true);
+            }
+            for (int i = 1; ; i++)
+                try
+                {
+                    if (!TakePlace(aside, file)) File.Move(aside, file, overwrite: true);
+                    return;
+                }
+                catch (Exception ex) when (i < 5 && ex is IOException or UnauthorizedAccessException) { Thread.Sleep(20); }
+        }
+    }
+
+    /// <summary>
+    /// Renames <paramref name="from"/> to <paramref name="to"/>, replacing it in one step, also while a program that shares
+    /// the file fully (a backup or sync program reading it) has it open: an ordinary move is refused then. False when it did
+    /// not happen, on a drive that cannot do this (not NTFS) too.
+    /// </summary>
+    static bool TakePlace(string from, string to)
+    {
+        using var h = CreateFileW(from, 0x00110000 /* DELETE | SYNCHRONIZE */, FileShare.ReadWrite | FileShare.Delete, 0, FileMode.Open, 0, 0);
+        if (h.IsInvalid) return false;
+        // FILE_RENAME_INFO: flags (padded to a pointer), root folder (none), length of the name in bytes, the name.
+        var name = System.Text.Encoding.Unicode.GetBytes(to);
+        var info = new byte[2 * nint.Size + sizeof(int) + name.Length + 2];
+        info[0] = 1 | 2;   // FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS
+        BitConverter.TryWriteBytes(info.AsSpan(2 * nint.Size), name.Length);
+        name.CopyTo(info, 2 * nint.Size + sizeof(int));
+        return SetFileInformationByHandle(h, 22 /* FileRenameInfoEx */, info, info.Length);
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, FileShare share, nint security, FileMode mode, uint flags, nint template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file, int kind, byte[] info, int size);
 
     /// <summary>state.json's text, with anything unsafe left out; <paramref name="rejected"/> lists what was left out.</summary>
     internal static State Parse(string json, out List<string> rejected)
@@ -177,10 +313,11 @@ public sealed class State
 
     public void Save()
     {
+        if (KeepFile) return;   // said in crash.log when it was loaded
         try
         {
             Directory.CreateDirectory(Dir);
-            File.WriteAllText(File_, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
+            WriteFile(File_, JsonSerializer.SerializeToUtf8Bytes(this, new JsonSerializerOptions { WriteIndented = true }));
         }
         catch (Exception ex) { CrashLog.Write("saving state.json", ex); }   // never silently: a lost save loses pins and tiles
     }
